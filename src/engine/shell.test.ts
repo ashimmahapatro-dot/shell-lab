@@ -276,6 +276,32 @@ describe("shell scripting", () => {
   });
 });
 
+describe("tac and userdel", () => {
+  it("prints a file's lines last-first with tac", () => {
+    sh.fs.writeFile("/root/abc.txt", "a\nb\nc\n");
+    expect(sh.run("tac abc.txt").output).toBe("c\nb\na");
+  });
+
+  it("removes a user but keeps the home folder without -r", () => {
+    sh.run("useradd asha");
+    expect(sh.run("userdel asha").status).toBe(0);
+    expect(sh.run("id asha").status).not.toBe(0);
+    expect(sh.fs.lookup("/home/asha")).not.toBeNull();
+  });
+
+  it("removes the home folder too with userdel -r", () => {
+    sh.run("useradd asha");
+    sh.run("userdel -r asha");
+    expect(sh.fs.lookup("/home/asha")).toBeNull();
+  });
+
+  it("runs the README loop script example", () => {
+    sh.run(`echo 'for name in ravi asha; do echo "hello $name"; done' > hi.sh`);
+    sh.run("chmod +x hi.sh");
+    expect(sh.run("./hi.sh").output).toBe("hello ravi\nhello asha");
+  });
+});
+
 describe("wc on files", () => {
   it("counts lines of a named file and prints its name", () => {
     expect(sh.run("wc -l app.log").output).toMatch(/^\d+ app\.log$/);

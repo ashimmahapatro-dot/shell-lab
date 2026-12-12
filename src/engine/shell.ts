@@ -452,6 +452,14 @@ const commands: Record<string, Handler> = {
     return ok(chunks.join("\n"));
   },
 
+  // tac: print lines last-first (the notes, p.6).
+  tac: (sh, args, stdin) => {
+    const src = textInput(sh, args, stdin, "tac");
+    if (typeof src !== "string") return src;
+    const lines = src.replace(/\n$/, "").split("\n");
+    return ok(lines.reverse().join("\n"));
+  },
+
   echo: (_sh, args) => {
     if (args[0] === "-n") return ok(args.slice(1).join(" "));
     return ok(args.join(" "));
@@ -793,6 +801,25 @@ const commands: Record<string, Handler> = {
     if (!sh.accounts.groups[name]) sh.accounts.addGroup(name, gid);
     sh.accounts.addUser(name, sh.accounts.nextUid(), gid, `/home/${name}`);
     sh.fs.mkdirp(`/home/${name}`, name, name);
+    return ok();
+  },
+
+  userdel: (sh, args) => {
+    const { flags, rest } = parseFlags(args);
+    const name = rest[0];
+    if (!name) return fail("userdel: no user name given", 2);
+    const user = sh.accounts.users[name];
+    if (!user) return fail(`userdel: user '${name}' does not exist`, 6);
+    if (name === "root") return fail("userdel: cannot remove the root account", 8);
+    delete sh.accounts.users[name];
+    for (const g of Object.values(sh.accounts.groups)) g.members = g.members.filter((m) => m !== name);
+    // The user's private group goes too, when no other user has it as primary group.
+    const own = sh.accounts.groups[name];
+    if (own && own.gid === user.gid && !Object.values(sh.accounts.users).some((u) => u.gid === own.gid)) {
+      delete sh.accounts.groups[name];
+    }
+    // -r also removes the home folder. Without -r the folder stays.
+    if (flags.has("r")) sh.fs.remove(user.home);
     return ok();
   },
 
