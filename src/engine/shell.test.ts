@@ -276,6 +276,13 @@ describe("shell scripting", () => {
   });
 });
 
+describe("wc on files", () => {
+  it("counts lines of a named file and prints its name", () => {
+    expect(sh.run("wc -l app.log").output).toMatch(/^\d+ app\.log$/);
+    expect(sh.run("wc -l app.log").output).not.toBe("0 app.log");
+  });
+});
+
 describe("loops and arithmetic", () => {
   it("loops over a list with for", () => {
     expect(sh.run("for i in 1 2 3; do echo $i; done").output).toBe("1\n2\n3");

@@ -489,16 +489,30 @@ const commands: Record<string, Handler> = {
     return { output: out.join("\n"), status: out.length > 0 ? 0 : 1 };
   },
 
-  wc: (_sh, args, stdin) => {
+  wc: (sh, args, stdin) => {
     const { flags, rest } = parseFlags(args);
-    const text = stdin ?? "";
-    const lines = text.split("\n").filter((l) => l.length > 0).length;
-    const words = text.split(/\s+/).filter(Boolean).length;
-    if (flags.has("l") && !flags.has("w") && !flags.has("c")) return ok(String(lines));
-    if (flags.has("w") && !flags.has("l") && !flags.has("c")) return ok(String(words));
-    if (flags.has("c") && !flags.has("l") && !flags.has("w")) return ok(String(text.length));
-    void rest;
-    return ok(`${lines} ${words} ${text.length}`);
+    const count = (text: string, name?: string): string => {
+      const lines = text.split("\n").filter((l) => l.length > 0).length;
+      const words = text.split(/\s+/).filter(Boolean).length;
+      // One flag prints only that count. No flag, or several, prints lines, words and bytes.
+      const flagCount = [flags.has("l"), flags.has("w"), flags.has("c")].filter(Boolean).length;
+      const picked: string[] = [];
+      if (flagCount === 0 || flagCount > 1) picked.push(String(lines), String(words), String(text.length));
+      else if (flags.has("l")) picked.push(String(lines));
+      else if (flags.has("w")) picked.push(String(words));
+      else picked.push(String(text.length));
+      const shown = picked.join(" ");
+      return name ? `${shown} ${name}` : shown;
+    };
+    if (rest.length === 0) return ok(count(stdin ?? ""));
+    const out: string[] = [];
+    for (const f of rest) {
+      const node = sh.fs.lookup(f);
+      if (!node) return fail(`wc: ${f}: No such file or directory`);
+      if (node.type !== "file") return fail(`wc: ${f}: Is a directory`);
+      out.push(count(node.content, f));
+    }
+    return ok(out.join("\n"));
   },
 
   sort: (sh, args, stdin) => {

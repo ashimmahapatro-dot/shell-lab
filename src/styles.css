@@ -211,7 +211,18 @@ button {
 }
 button:hover { border-color: var(--ink-soft); }
 button:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
-.row { margin-top: 14px; }
+.row { margin-top: 14px; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.row select {
+  padding: 6px 8px;
+  font: inherit;
+  font-size: 14px;
+  border: 1px solid var(--rule);
+  border-radius: var(--radius);
+  background: var(--paper);
+  color: inherit;
+}
+.row label.fine, .row span.fine { margin: 0; }
+.row span.fine { margin-left: auto; }
 
 /* Interview */
 .options { display: grid; gap: 8px; margin-bottom: 10px; }
@@ -274,7 +285,7 @@ button:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
   border-radius: 4px;
   background: var(--paper);
 }
-.row button.active { border-color: var(--accent); color: var(--accent); }
+.row button.active { border-color: var(--signal); color: var(--signal); font-weight: 600; }
 .row button:disabled, .options button:disabled { opacity: 0.7; cursor: default; }
 .typed { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 12px 0; }
 .typed input {
