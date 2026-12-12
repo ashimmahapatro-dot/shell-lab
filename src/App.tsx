@@ -3,7 +3,7 @@ import { createSession } from "./engine/seed";
 import { KNOWN_COMMANDS, type Shell } from "./engine/shell";
 
 import { missions } from "./missions";
-import { questions, type QuestionType } from "./questions";
+import { questions, TOPICS, type QuestionType, type Topic } from "./questions";
 import { CATALOG, GROUPS } from "./catalog";
 
 type Line = { text: string; kind: "prompt" | "out" | "err" | "info" };
@@ -47,6 +47,7 @@ export default function App() {
   const [panel, setPanel] = useState<Panel>("guide");
   const [missionIndex, setMissionIndex] = useState(0);
   const [qKind, setQKind] = useState<"all" | QuestionType>("all");
+  const [qTopic, setQTopic] = useState<"all" | Topic>("all");
   const [qIndex, setQIndex] = useState(0);
   // The learner's answer to the current question: the picked option or true/false, or the typed command.
   const [answered, setAnswered] = useState<{ ok: boolean; shown: string } | null>(null);
@@ -60,19 +61,28 @@ export default function App() {
   const mission = missions[missionIndex];
   const missionDone = useMemo(() => mission.check(sh.fs), [mission, sh, tick]);
   const doneCount = useMemo(() => missions.filter((m) => m.check(sh.fs)).length, [sh, tick]);
-  const pool = qKind === "all" ? questions : questions.filter((x) => x.type === qKind);
-  const q = pool[qIndex % pool.length];
+  const pool = questions.filter(
+    (x) => (qKind === "all" || x.type === qKind) && (qTopic === "all" || x.topic === qTopic),
+  );
+  const q = pool.length > 0 ? pool[qIndex % pool.length] : null;
 
   function resetQuestion(next: number) {
-    setQIndex(next);
+    setQIndex(pool.length > 0 ? ((next % pool.length) + pool.length) % pool.length : 0);
     setAnswered(null);
     setPicked(null);
     setTyped("");
   }
 
+  function randomQuestion() {
+    if (pool.length < 2) return resetQuestion(0);
+    let next = qIndex;
+    while (next === qIndex) next = Math.floor(Math.random() * pool.length);
+    resetQuestion(next);
+  }
+
   /** Check a typed command in a fresh sandbox, so earlier practice cannot change the result. */
   function checkCommand(command: string) {
-    if (q.type !== "command") return;
+    if (!q || q.type !== "command") return;
     const sandbox = createSession();
     const r = sandbox.run(command);
     const ok = q.check(r.output, sandbox);
@@ -242,8 +252,8 @@ export default function App() {
                   </li>
                   <li>
                     Open <strong>Interview</strong>. Questions come in three types: multiple choice, true or false, and
-                    type the command, which runs in a fresh sandbox. Read the explanation and the notes page it comes
-                    from.
+                    type the command, which runs in a fresh sandbox. Filter by type or topic, use Random question to
+                    mix them, and read the explanation and the notes page each one comes from.
                   </li>
                   <li>
                     Read the <strong>Commands</strong> tab to see the notes page for each command, then check it in your
@@ -393,6 +403,32 @@ export default function App() {
                   </button>
                 ))}
               </div>
+              <div className="row">
+                <label className="fine" htmlFor="topic-filter">Topic</label>
+                <select
+                  id="topic-filter"
+                  value={qTopic}
+                  onChange={(e) => {
+                    setQTopic(e.target.value as "all" | Topic);
+                    resetQuestion(0);
+                  }}
+                >
+                  <option value="all">All topics</option>
+                  {TOPICS.map((t) => (
+                    <option key={t.value} value={t.value}>
+                      {t.label}
+                    </option>
+                  ))}
+                </select>
+                <span className="fine">
+                  {pool.length === 0 ? "0 questions" : `Question ${(qIndex % pool.length) + 1} of ${pool.length}`}
+                </span>
+              </div>
+
+              {q === null ? (
+                <p className="body">No questions match these filters. Choose another type or topic.</p>
+              ) : (
+                <>
               <p className="body">{q.question}</p>
 
               {q.type === "choice" && (
@@ -478,7 +514,12 @@ export default function App() {
                 <button type="button" onClick={() => resetQuestion(qIndex + 1)}>
                   Next question
                 </button>
+                <button type="button" onClick={randomQuestion}>
+                  Random question
+                </button>
               </div>
+                </>
+              )}
             </div>
           )}
         </aside>

@@ -92,7 +92,9 @@ export function createSession(now?: () => Date): Shell {
         ),
       }),
     }),
-    etc: dir({}),
+    etc: dir({
+      shells: file(["/bin/sh", "/bin/bash", "/sbin/nologin", "/usr/bin/tcsh", "/bin/tcsh", "/bin/csh"].join("\n") + "\n"),
+    }),
     tmp: dir({}, "root", "root", 0o1777),
   });
 

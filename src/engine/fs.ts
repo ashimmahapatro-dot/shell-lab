@@ -79,7 +79,11 @@ export class VirtualFs {
   }
 
   /** Create or overwrite a file. Returns an error message or null. */
-  writeFile(path: string, content: string, opts: { append?: boolean; owner?: string; group?: string } = {}): string | null {
+  writeFile(
+    path: string,
+    content: string,
+    opts: { append?: boolean; owner?: string; group?: string; mode?: number } = {},
+  ): string | null {
     const existing = this.lookup(path);
     if (existing && existing.type === "dir") return `${path}: Is a directory`;
     if (existing && existing.type === "file") {
@@ -93,7 +97,7 @@ export class VirtualFs {
       content,
       owner: opts.owner ?? "root",
       group: opts.group ?? "root",
-      mode: 0o644,
+      mode: opts.mode ?? 0o644,
       ino: this.newIno(),
     };
     return null;

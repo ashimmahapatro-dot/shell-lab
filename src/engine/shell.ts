@@ -461,24 +461,31 @@ const commands: Record<string, Handler> = {
     const { flags, rest } = parseFlags(args);
     const [pattern, ...files] = rest;
     if (pattern === undefined) return fail("Usage: grep [OPTION]... PATTERNS [FILE]...", 2);
-    let lines: { name?: string; text: string }[] = [];
+    let lines: { name?: string; text: string; num: number }[] = [];
     if (files.length === 0) {
-      lines = (stdin ?? "").split("\n").map((text) => ({ text }));
+      lines = (stdin ?? "").split("\n").map((text, i) => ({ text, num: i + 1 }));
     } else {
       for (const f of files) {
         const node = sh.fs.lookup(f);
         if (!node) return fail(`grep: ${f}: No such file or directory`, 2);
         if (node.type !== "file") return fail(`grep: ${f}: Is a directory`, 2);
-        for (const text of node.content.split("\n")) lines.push({ name: files.length > 1 ? f : undefined, text });
+        node.content.split("\n").forEach((text, i) => lines.push({ name: files.length > 1 ? f : undefined, text, num: i + 1 }));
       }
     }
+    const escaped = pattern.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const wordRe = new RegExp(`\\b${escaped}\\b`, flags.has("i") ? "i" : "");
     const matched = lines.filter(({ text }) => {
       let hit: boolean;
       if (flags.has("E")) hit = new RegExp(pattern, flags.has("i") ? "i" : "").test(text);
+      else if (flags.has("w")) hit = wordRe.test(text);
       else hit = flags.has("i") ? text.toLowerCase().includes(pattern.toLowerCase()) : text.includes(pattern);
       return flags.has("v") ? !hit : hit;
     });
-    const out = matched.map(({ name, text }) => (name ? `${name}:${text}` : text));
+    if (flags.has("c")) return ok(String(matched.length));
+    const out = matched.map(({ name, text, num }) => {
+      const prefix = [name, flags.has("n") ? String(num) : null].filter((x) => x !== null && x !== undefined);
+      return prefix.length ? `${prefix.join(":")}:${text}` : text;
+    });
     return { output: out.join("\n"), status: out.length > 0 ? 0 : 1 };
   },
 
@@ -519,15 +526,18 @@ const commands: Record<string, Handler> = {
     return ok(out.map((o) => (flags.has("c") ? `${String(o.n).padStart(7)} ${o.text}` : o.text)).join("\n"));
   },
 
-  head: (_sh, args, stdin) => {
+  head: (sh, args, stdin) => {
     const { n, rest } = countArg(args);
-    void rest;
-    return ok((stdin ?? "").split("\n").slice(0, n).join("\n"));
+    const src = textInput(sh, rest, stdin, "head");
+    if (typeof src !== "string") return src;
+    return ok(src.split("\n").slice(0, n).join("\n"));
   },
 
-  tail: (_sh, args, stdin) => {
-    const { n } = countArg(args);
-    const lines = (stdin ?? "").split("\n");
+  tail: (sh, args, stdin) => {
+    const { n, rest } = countArg(args);
+    const src = textInput(sh, rest, stdin, "tail");
+    if (typeof src !== "string") return src;
+    const lines = src.split("\n");
     return ok(lines.slice(Math.max(0, lines.length - n)).join("\n"));
   },
 
@@ -551,7 +561,11 @@ const commands: Record<string, Handler> = {
   touch: (sh, args) => {
     for (const path of args) {
       if (!sh.fs.lookup(path)) {
-        const err = sh.fs.writeFile(path, "", { owner: sh.user, group: sh.groupOf(sh.user) });
+        const err = sh.fs.writeFile(path, "", {
+          owner: sh.user,
+          group: sh.groupOf(sh.user),
+          mode: 0o666 & ~sh.umask,
+        });
         if (err) return fail(`touch: cannot touch '${path}': No such file or directory`);
       }
     }
@@ -1046,7 +1060,24 @@ const commands: Record<string, Handler> = {
     return ok(` ${hh}:${mm}:${ss} up 3 days,  2:10,  1 user,  load average: 0.00, 0.01, 0.05`);
   },
 
-  date: (sh) => ok(sh.now().toDateString() + " " + sh.now().toTimeString().slice(0, 8)),
+  date: (sh, args) => {
+    const now = sh.now();
+    const fmt = args.find((a) => a.startsWith("+"));
+    if (!fmt) return ok(now.toDateString() + " " + now.toTimeString().slice(0, 8));
+    const pad = (n: number) => String(n).padStart(2, "0");
+    const parts: Record<string, string> = {
+      Y: String(now.getFullYear()),
+      m: pad(now.getMonth() + 1),
+      d: pad(now.getDate()),
+      H: pad(now.getHours()),
+      M: pad(now.getMinutes()),
+      S: pad(now.getSeconds()),
+      F: `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`,
+      T: `${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`,
+      "%": "%",
+    };
+    return ok(fmt.slice(1).replace(/%(.)/g, (whole, c: string) => (c in parts ? parts[c] : whole)));
+  },
 
   uname: (_sh, args) => {
     const { flags } = parseFlags(args);
@@ -1082,7 +1113,12 @@ const commands: Record<string, Handler> = {
 
   su: () => fail("su: switching users is not simulated in this lab. Use sudo <command> to run as root.", 1),
 
-  umask: () => ok("0022"),
+  umask: (sh, args) => {
+    if (args[0] === undefined) return ok("0" + sh.umask.toString(8).padStart(3, "0"));
+    if (!/^[0-7]{1,4}$/.test(args[0])) return fail(`bash: umask: ${args[0]}: invalid octal number`);
+    sh.umask = parseInt(args[0], 8) & 0o777;
+    return ok();
+  },
 
   ifconfig: () =>
     ok(
@@ -1341,6 +1377,18 @@ const commands: Record<string, Handler> = {
   man: (_sh, args) => fail(`No manual entry for ${args[0] ?? ""} in this lab. Use the notes page cited in the Commands panel.`, 16),
 };
 
+/**
+ * Text for head and tail: the named file when one is given, otherwise piped input.
+ * Returns an error result when the file is missing.
+ */
+function textInput(sh: Shell, files: string[], stdin: string | null | undefined, cmd: string): string | RunResult {
+  if (files.length === 0) return stdin ?? "";
+  const node = sh.fs.lookup(files[0]);
+  if (!node) return fail(`${cmd}: cannot open '${files[0]}' for reading: No such file or directory`);
+  if (node.type !== "file") return fail(`${cmd}: error reading '${files[0]}': Is a directory`);
+  return node.content;
+}
+
 function countArg(args: string[]): { n: number; rest: string[] } {
   let n = 10;
   const rest: string[] = [];
@@ -1363,6 +1411,8 @@ export class Shell {
   history: string[] = [];
   lastStatus = 0;
   env: Record<string, string>;
+  /** File creation mask for this session (default 022, as on RHEL). */
+  umask = 0o022;
   now: () => Date;
 
   constructor(init: ShellInit & { now?: () => Date }) {

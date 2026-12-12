@@ -1,42 +1,47 @@
 import { describe, expect, it } from "vitest";
 import { createSession } from "./engine/seed";
-import { questions, type CommandQ } from "./questions";
-
-/** A correct answer for each command question, typed into a fresh sandbox. */
-const ANSWERS: Record<string, string> = {
-  "Count the lines that contain ERROR": "grep ERROR app.log | wc -l",
-  "Show the uid and the groups of user ravi": "id ravi",
-  "Create a symbolic link named secure.link": "ln -s /var/log/secure secure.link",
-  "Show the inode number of app.log": "ls -i app.log",
-  "Search the /root folder for files named app.log": "find /root -name app.log",
-};
+import { questions, TOPICS, type CommandQ } from "./questions";
 
 describe("interview question bank", () => {
-  it("has all three question types", () => {
-    const types = new Set(questions.map((q) => q.type));
-    expect(types).toEqual(new Set(["choice", "truefalse", "command"]));
+  it("has all three question types with enough questions to practise", () => {
+    const count = (t: string) => questions.filter((q) => q.type === t).length;
+    expect(count("choice")).toBeGreaterThanOrEqual(40);
+    expect(count("truefalse")).toBeGreaterThanOrEqual(20);
+    expect(count("command")).toBeGreaterThanOrEqual(20);
+  });
+
+  it("every question has a page citation and a topic that is listed", () => {
+    const topics = new Set(TOPICS.map((t) => t.value));
+    for (const q of questions) {
+      expect(q.page, q.question).toMatch(/p\.\d/);
+      expect(topics.has(q.topic), q.question).toBe(true);
+    }
   });
 
   it("every choice answer index is a real option", () => {
     for (const q of questions) {
-      if (q.type === "choice") expect(q.answer).toBeGreaterThanOrEqual(0);
-      if (q.type === "choice") expect(q.answer).toBeLessThan(q.options.length);
+      if (q.type === "choice") {
+        expect(q.answer, q.question).toBeGreaterThanOrEqual(0);
+        expect(q.answer, q.question).toBeLessThan(q.options.length);
+      }
     }
   });
 
-  it("every command question has a sample answer that passes its check", () => {
+  it("no two questions have the same text", () => {
+    const texts = questions.map((q) => q.question);
+    expect(new Set(texts).size).toBe(texts.length);
+  });
+
+  it("every command question's sample answer passes its own check in a fresh sandbox", () => {
     const commands = questions.filter((q): q is CommandQ => q.type === "command");
-    expect(commands.length).toBe(Object.keys(ANSWERS).length);
     for (const q of commands) {
-      const key = Object.keys(ANSWERS).find((k) => q.question.startsWith(k));
-      expect(key, q.question).toBeDefined();
       const sandbox = createSession();
-      const r = sandbox.run(ANSWERS[key!]);
-      expect(q.check(r.output, sandbox), `${ANSWERS[key!]} -> ${r.output}`).toBe(true);
+      const r = sandbox.run(q.sample);
+      expect(q.check(r.output, sandbox), `${q.sample} -> ${JSON.stringify(r.output)}`).toBe(true);
     }
   });
 
-  it("a wrong command does not pass the check", () => {
+  it("a wrong command does not pass the inode check", () => {
     const q = questions.find((x): x is CommandQ => x.type === "command" && x.question.startsWith("Show the inode"))!;
     const sandbox = createSession();
     const r = sandbox.run("ls app.log");
