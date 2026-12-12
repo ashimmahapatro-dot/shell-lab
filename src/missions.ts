@@ -57,6 +57,15 @@ export const missions: Mission[] = [
     },
   },
   {
+    id: "run-script",
+    title: "Run a script",
+    brief:
+      "/root/check.sh counts the ERROR lines in app.log and writes report.txt. Make the script executable with chmod +x, then run it with ./check.sh. Done when report.txt says 'Too many errors: 3'.",
+    hint: "chmod +x check.sh, then ./check.sh",
+    notes: "Shell scripting",
+    check: (fs) => (text(fs, "/root/report.txt") ?? "").trim() === "Too many errors: 3",
+  },
+  {
     id: "failed-logins",
     title: "Find failed logins",
     brief:

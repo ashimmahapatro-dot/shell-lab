@@ -166,6 +166,138 @@ function humanSize(bytes: number): string {
 
 /* ---------- command table ---------- */
 
+/* ---------- scripting helpers ---------- */
+
+type Stmt =
+  | { kind: "cmd"; text: string }
+  | { kind: "if"; branches: { cond: string; body: Stmt[] }[]; otherwise: Stmt[] | null };
+
+/** Build a tree of commands and if-blocks from ;-separated statement fragments. */
+export function parseScript(parts: string[]): Stmt[] {
+  let i = 0;
+  const block = (stops: string[]): Stmt[] => {
+    const out: Stmt[] = [];
+    while (i < parts.length) {
+      const p = parts[i];
+      const word = p.split(/\s+/)[0];
+      if (stops.includes(word)) return out;
+      if (word === "if") {
+        const branches: { cond: string; body: Stmt[] }[] = [];
+        let otherwise: Stmt[] | null = null;
+        let header = p.slice(2).trim();
+        i++;
+        for (;;) {
+          const cond = header.replace(/\s+then$/, "").trim();
+          if (parts[i] === "then") i++;
+          branches.push({ cond, body: block(["elif", "else", "fi"]) });
+          const next = parts[i] ?? "";
+          const nextWord = next.split(/\s+/)[0];
+          if (nextWord === "elif") {
+            header = next.slice(4).trim();
+            i++;
+            continue;
+          }
+          if (nextWord === "else") {
+            i++;
+            otherwise = block(["fi"]);
+          }
+          if ((parts[i] ?? "").split(/\s+/)[0] === "fi") i++;
+          break;
+        }
+        out.push({ kind: "if", branches, otherwise });
+        continue;
+      }
+      out.push({ kind: "cmd", text: p });
+      i++;
+    }
+    return out;
+  };
+  return block([]);
+}
+
+/**
+ * Split block keywords out of one ;-separated piece, so that
+ * "then echo a" becomes ["then", "echo a"] and "if X then" becomes ["if X", "then"].
+ */
+export function splitKeywords(piece: string): string[] {
+  const head = piece.match(/^(if|elif)\b(.*?)\s+then(?:\s+(.*))?$/);
+  if (head) return [`${head[1]}${head[2]}`, "then", ...(head[3] ? splitKeywords(head[3]) : [])];
+  const kw = piece.match(/^(then|else|fi)(?:\s+(.*))?$/);
+  if (kw) return [kw[1], ...(kw[2] ? splitKeywords(kw[2]) : [])];
+  return [piece];
+}
+
+/** Index of the ')' that closes the '(' at index open, or -1. */
+function findClose(s: string, open: number): number {
+  let depth = 0;
+  for (let j = open; j < s.length; j++) {
+    if (s[j] === "(") depth++;
+    else if (s[j] === ")") {
+      depth--;
+      if (depth === 0) return j;
+    }
+  }
+  return -1;
+}
+
+/** The test command: file checks, string checks and numeric comparisons. */
+export function testArgs(fs: VirtualFs, args: string[]): boolean {
+  if (args[0] === "!") return !testArgs(fs, args.slice(1));
+  if (args.length === 0) return false;
+  if (args.length === 1) return args[0] !== "";
+  if (args.length === 2) {
+    const [op, x] = args;
+    switch (op) {
+      case "-z":
+        return x === "";
+      case "-n":
+        return x !== "";
+      case "-e":
+      case "-f":
+      case "-d":
+      case "-r":
+      case "-w":
+      case "-x": {
+        const node = fs.lookup(x);
+        if (!node) return false;
+        if (op === "-d") return node.type === "dir";
+        if (op === "-f") return node.type === "file";
+        if (op === "-x") return (node.mode & 0o111) !== 0;
+        return true;
+      }
+      default:
+        return false;
+    }
+  }
+  if (args.length === 3) {
+    const [a, op, b] = args;
+    const na = Number(a);
+    const nb = Number(b);
+    switch (op) {
+      case "=":
+      case "==":
+        return a === b;
+      case "!=":
+        return a !== b;
+      case "-eq":
+        return na === nb;
+      case "-ne":
+        return na !== nb;
+      case "-gt":
+        return na > nb;
+      case "-lt":
+        return na < nb;
+      case "-ge":
+        return na >= nb;
+      case "-le":
+        return na <= nb;
+      default:
+        return false;
+    }
+  }
+  return false;
+}
+
 /** Simulated yum and dnf. Package names are fixed examples; nothing is installed. */
 function yumCmd(args: string[]): RunResult {
   const sub = args[0];
@@ -997,13 +1129,31 @@ const commands: Record<string, Handler> = {
 
   more: (sh, args, stdin) => (args.length ? commands.cat(sh, args, stdin) : ok(stdin ?? "")),
 
-  read: () => ok(""),
 
   rev: (_sh, _args, stdin) => ok((stdin ?? "").split("\n").map((l) => [...l].reverse().join("")).join("\n")),
 
   egrep: (sh, args, stdin) => commands.grep(sh, ["-E", ...args], stdin),
 
-  sh: () => ok("sh: starting a new shell is not simulated. Commands run directly in this lab."),
+  sh: (shell, args) => (args[0] ? shell.runFile(args[0], args.slice(1), false) : fail("sh: no script given", 1)),
+
+  bash: (shell, args) => (args[0] ? shell.runFile(args[0], args.slice(1), false) : fail("bash: no script given", 1)),
+
+  test: (sh, args) => (testArgs(sh.fs, args) ? ok() : fail("", 1)),
+
+  "[": (sh, args) => {
+    const inner = args[args.length - 1] === "]" ? args.slice(0, -1) : args;
+    return testArgs(sh.fs, inner) ? ok() : fail("", 1);
+  },
+
+  read: (sh, args, stdin) => {
+    const name = args[0] ?? "REPLY";
+    if (!stdin) {
+      sh.env[name] = "";
+      return fail("", 1);
+    }
+    sh.env[name] = stdin.split("\n")[0];
+    return ok();
+  },
 
   vi: () => ok("vi is a full-screen editor and is not simulated in this lab. Use echo or > to write files."),
 
@@ -1198,6 +1348,14 @@ export class Shell {
         continue;
       }
       if (ch === "$" && quote !== "'") {
+        if (line[i + 1] === "(") {
+          const end = findClose(line, i + 1);
+          if (end > 0) {
+            out += this.capture(line.slice(i + 2, end));
+            i = end;
+            continue;
+          }
+        }
         const rest = line.slice(i + 1);
         if (rest.startsWith("?")) {
           out += String(this.lastStatus);
@@ -1218,10 +1376,23 @@ export class Shell {
     return out;
   }
 
+  /** Run one typed line. Scripts and lines with several commands go through execScript. */
   run(line: string): RunResult {
     const trimmed = line.trim();
     if (trimmed === "") return ok();
     this.history.push(trimmed);
+    if (trimmed.startsWith("#")) return ok();
+    if (splitTopLevel(trimmed, ";").length > 1 || /^if\b/.test(trimmed)) return this.execScript([trimmed]);
+    return this.exec(trimmed);
+  }
+
+  /** Run one simple command line: assignment, pipes, redirection. No history, no ; splitting. */
+  exec(trimmed: string): RunResult {
+    if (/^[A-Za-z_]\w*=/.test(trimmed) && !/\s/.test(trimmed.split("=")[0])) {
+      const eq = trimmed.indexOf("=");
+      this.env[trimmed.slice(0, eq)] = tokenize(this.expand(trimmed.slice(eq + 1))).join(" ");
+      return this.finish(ok());
+    }
 
     const expanded = this.expand(trimmed);
     let body = expanded;
@@ -1240,6 +1411,9 @@ export class Shell {
       const [name, ...args] = tokenize(stage);
       if (!name) {
         return this.finish(fail("bash: syntax error near unexpected token `|'", 2));
+      }
+      if (name.startsWith("./") || name.startsWith("/")) {
+        return this.runFile(name, args, true);
       }
       const handler = commands[name];
       if (!handler) return this.finish(fail(`bash: ${name}: command not found`, 127));
@@ -1261,6 +1435,88 @@ export class Shell {
     }
     void lastOutput;
     return this.finish({ output: (stdin ?? "").replace(/\n$/, ""), status });
+  }
+
+  /** Run a multi-line script (or a few ;-separated commands) and return its combined output. */
+  execScript(lines: string[]): RunResult {
+    const parts: string[] = [];
+    for (const raw of lines) {
+      const line = raw.trim();
+      if (line === "" || line.startsWith("#")) continue;
+      for (const piece of splitTopLevel(line, ";")) if (piece) parts.push(...splitKeywords(piece));
+    }
+    const { output, status } = this.execStmts(parseScript(parts));
+    return this.finish({ output: output.join("\n").replace(/\n$/, ""), status });
+  }
+
+  private execStmts(stmts: Stmt[]): { output: string[]; status: number } {
+    const out: string[] = [];
+    let status = 0;
+    for (const s of stmts) {
+      if (s.kind === "cmd") {
+        const r = this.exec(s.text);
+        if (r.output) out.push(r.output);
+        status = r.status;
+        continue;
+      }
+      let ran = false;
+      for (const b of s.branches) {
+        if (this.evalCond(b.cond)) {
+          const r = this.execStmts(b.body);
+          out.push(...r.output);
+          status = r.status;
+          ran = true;
+          break;
+        }
+      }
+      if (!ran && s.otherwise) {
+        const r = this.execStmts(s.otherwise);
+        out.push(...r.output);
+        status = r.status;
+      } else if (!ran) {
+        status = 0;
+      }
+    }
+    return { output: out, status };
+  }
+
+  /** Condition of an if or elif: [ ... ] or test, otherwise the status of a command. */
+  private evalCond(cond: string): boolean {
+    const c = cond.trim();
+    if (c.startsWith("[") && c.endsWith("]")) {
+      return testArgs(this.fs, tokenize(this.expand(c.slice(1, -1))));
+    }
+    if (c.startsWith("test ")) return testArgs(this.fs, tokenize(this.expand(c.slice(5))));
+    return this.exec(c).status === 0;
+  }
+
+  /** Run a script file. ./name needs the executable bit; sh and bash do not. */
+  runFile(path: string, args: string[], needExec: boolean): RunResult {
+    const node = this.fs.lookup(path);
+    if (!node || node.type !== "file") {
+      return this.finish(fail(`bash: ${path}: No such file or directory`, 127));
+    }
+    if (needExec && (node.mode & 0o111) === 0) {
+      return this.finish(fail(`bash: ${path}: Permission denied`, 126));
+    }
+    const saved = args.map((_, i) => this.env[String(i + 1)]);
+    args.forEach((a, i) => {
+      this.env[String(i + 1)] = a;
+    });
+    try {
+      return this.finish(this.execScript(node.content.split("\n")));
+    } finally {
+      args.forEach((_, i) => {
+        const k = String(i + 1);
+        if (saved[i] === undefined) delete this.env[k];
+        else this.env[k] = saved[i];
+      });
+    }
+  }
+
+  /** Output of a command used inside $(...). */
+  private capture(inner: string): string {
+    return this.exec(inner.trim()).output.replace(/\n+$/, "");
   }
 
   private finish(result: RunResult): RunResult {

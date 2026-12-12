@@ -228,6 +228,54 @@ describe("commands from the lecture videos", () => {
   });
 });
 
+describe("shell scripting", () => {
+  it("runs an if/else script with sh", () => {
+    sh.fs.writeFile("/root/t.sh", "#!/bin/bash\nif [ 3 -gt 2 ]; then\n  echo big\nelse\n  echo small\nfi\n");
+    expect(sh.run("sh t.sh").output).toBe("big");
+  });
+
+  it("takes the elif branch when the if is false", () => {
+    expect(sh.run("if [ 1 -eq 2 ]; then echo a; elif [ 2 -eq 2 ]; then echo b; else echo c; fi").output).toBe("b");
+  });
+
+  it("runs the else branch when nothing matches", () => {
+    expect(sh.run("if [ 1 -eq 2 ]; then echo a; else echo c; fi").output).toBe("c");
+  });
+
+  it("stores command output with $(...)", () => {
+    expect(sh.run("n=$(grep ERROR app.log | wc -l)").status).toBe(0);
+    expect(sh.run("echo $n").output).toBe("3");
+  });
+
+  it("refuses ./script.sh until it is executable", () => {
+    sh.fs.writeFile("/root/x.sh", "echo hi\n");
+    expect(sh.run("./x.sh").status).toBe(126);
+    sh.run("chmod +x x.sh");
+    expect(sh.run("./x.sh").output).toBe("hi");
+  });
+
+  it("passes arguments as $1", () => {
+    sh.fs.writeFile("/root/a.sh", 'echo "hi $1"\n');
+    expect(sh.run("sh a.sh bob").output).toBe("hi bob");
+  });
+
+  it("checks file type with test and [", () => {
+    expect(sh.run("if [ -f app.log ]; then echo yes; fi").output).toBe("yes");
+    expect(sh.run("[ -d app.log ]").status).toBe(1);
+  });
+
+  it("reads a value from piped input with read", () => {
+    sh.run("echo hello | read word");
+    expect(sh.run("echo $word").output).toBe("hello");
+  });
+
+  it("runs the sample check.sh once it is executable", () => {
+    sh.run("chmod +x check.sh");
+    sh.run("./check.sh");
+    expect(sh.run("cat report.txt").output).toBe("Too many errors: 3");
+  });
+});
+
 describe("errors", () => {
   it("returns 127 for an unknown command", () => {
     const result = sh.run("frobnicate host");

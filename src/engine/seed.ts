@@ -52,6 +52,18 @@ export function createSession(now?: () => Date): Shell {
           ].join("\n"),
         ),
         "users.txt": file(["ravi", "asha", "ravi", "dev", "asha", "ravi"].join("\n")),
+        "check.sh": file(
+          [
+            "#!/bin/bash",
+            "# counts ERROR lines and writes a report",
+            "count=$(grep ERROR app.log | wc -l)",
+            "if [ $count -gt 2 ]; then",
+            '  echo "Too many errors: $count" > report.txt',
+            "else",
+            '  echo "Errors are fine: $count" > report.txt',
+            "fi",
+          ].join("\n"),
+        ),
         "yy": file("hello linux, this text is compressed by gzip in the mission"),
         "notes.txt": file("kill -9 PID ends a process at once.\nchmod 770 project gives owner and group full access."),
       },

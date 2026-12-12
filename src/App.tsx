@@ -7,7 +7,24 @@ import { questions } from "./questions";
 import { CATALOG, GROUPS } from "./catalog";
 
 type Line = { text: string; kind: "prompt" | "out" | "err" | "info" };
-type Panel = "missions" | "commands" | "interview";
+type Panel = "guide" | "missions" | "commands" | "interview";
+
+const PANEL_LABELS: Record<Panel, string> = {
+  guide: "Guide",
+  missions: "Missions",
+  commands: "Commands",
+  interview: "Interview",
+};
+
+const SCRIPT_EXAMPLE = `echo '#!/bin/bash' > hello.sh
+echo 'name=$1' >> hello.sh
+echo 'if [ -z "$name" ]; then' >> hello.sh
+echo '  echo "Hello, stranger"' >> hello.sh
+echo 'else' >> hello.sh
+echo '  echo "Hello, $name"' >> hello.sh
+echo 'fi' >> hello.sh
+chmod +x hello.sh
+./hello.sh Asha`;
 
 const WELCOME: Line[] = [
   { text: "Shell Lab. A sandboxed RHEL-style shell for practising the notes.", kind: "info" },
@@ -27,7 +44,7 @@ export default function App() {
   const [lines, setLines] = useState<Line[]>(WELCOME);
   const [draft, setDraft] = useState("");
   const [tick, setTick] = useState(0);
-  const [panel, setPanel] = useState<Panel>("missions");
+  const [panel, setPanel] = useState<Panel>("guide");
   const [missionIndex, setMissionIndex] = useState(0);
   const [qIndex, setQIndex] = useState(0);
   const [answered, setAnswered] = useState<number | null>(null);
@@ -162,7 +179,7 @@ export default function App() {
 
         <aside className="side">
           <div className="tabs" role="tablist" aria-label="Panels">
-            {(["missions", "commands", "interview"] as Panel[]).map((p) => (
+            {(["guide", "missions", "commands", "interview"] as Panel[]).map((p) => (
               <button
                 key={p}
                 role="tab"
@@ -170,10 +187,100 @@ export default function App() {
                 className={panel === p ? "tab active" : "tab"}
                 onClick={() => setPanel(p)}
               >
-                {p === "missions" ? "Missions" : p === "commands" ? "Commands" : "Interview"}
+                {PANEL_LABELS[p]}
               </button>
             ))}
           </div>
+
+          {panel === "guide" && (
+            <div className="card guide" role="tabpanel">
+              <section>
+                <h2>What this is for</h2>
+                <p>
+                  Shell Lab is a Linux terminal that runs in your browser. It lets you practise the commands from your
+                  Linux notes safely: nothing on your computer or on a real server is changed. Use it to learn what a
+                  command does before you need it in an interview or on a real RHEL 9 machine.
+                </p>
+              </section>
+
+              <section>
+                <h2>Start in five steps</h2>
+                <ol>
+                  <li>
+                    Pick a command in the <strong>Commands</strong> tab. Its example loads into the terminal. Press Enter
+                    to run it.
+                  </li>
+                  <li>
+                    Press <kbd>Tab</kbd> to complete a command name. Use <kbd>↑</kbd> and <kbd>↓</kbd> to repeat earlier
+                    lines. Press <kbd>Ctrl</kbd>+<kbd>L</kbd> or type <code>clear</code> to empty the screen.
+                  </li>
+                  <li>
+                    Open <strong>Missions</strong> and follow the tasks in order. Each one checks the files you made in
+                    the sandbox.
+                  </li>
+                  <li>
+                    Open <strong>Interview</strong>, choose an answer, then read the explanation and the notes page it
+                    comes from.
+                  </li>
+                  <li>
+                    Read the <strong>Commands</strong> tab to see the notes page for each command, then check it in your
+                    typed PDF.
+                  </li>
+                </ol>
+                <div className="examples">
+                  {["ls -l", "grep ERROR app.log | wc -l", "useradd asha", "id asha"].map((ex) => (
+                    <button key={ex} type="button" onClick={() => useExample(ex)}>
+                      <code>{ex}</code>
+                    </button>
+                  ))}
+                </div>
+              </section>
+
+              <section>
+                <h2>Write a script</h2>
+                <p>
+                  A script is a text file of commands. Shell Lab runs it line by line. It supports <code>if</code>,{" "}
+                  <code>elif</code> and <code>else</code>, <code>$(...)</code> to store a command's output, variables,
+                  and <code>$1</code> for the first argument. Loops (<code>for</code>, <code>while</code>) are not
+                  supported yet.
+                </p>
+                <pre>
+                  <code>{SCRIPT_EXAMPLE}</code>
+                </pre>
+                <button
+                  type="button"
+                  onClick={() => {
+                    for (const l of SCRIPT_EXAMPLE.split("\n")) submit(l);
+                    inputRef.current?.focus();
+                  }}
+                >
+                  Run this script line by line
+                </button>
+                <p className="fine">
+                  Like on a real system, a script needs the executable bit before it runs. Use <code>chmod +x</code>, or
+                  run it with <code>sh hello.sh</code> instead.
+                </p>
+              </section>
+
+              <section>
+                <h2>What is simulated</h2>
+                <p>
+                  File commands such as <code>ls</code>, <code>cp</code>, <code>chmod</code>, <code>tar</code> and{" "}
+                  <code>grep</code> really change the sandbox. Commands that need real hardware or services, such as{" "}
+                  <code>yum</code>, <code>systemctl</code>, <code>mkfs</code>, <code>lvcreate</code>, <code>ssh</code> and{" "}
+                  <code>ping</code>, print example output and change nothing.
+                </p>
+              </section>
+
+              <section>
+                <h2>Where the page numbers come from</h2>
+                <p>
+                  Page numbers come from the research index of your Linux notes. They have not all been checked against
+                  the typed PDF yet, so confirm them there before you rely on them.
+                </p>
+              </section>
+            </div>
+          )}
 
           {panel === "missions" && (
             <div className="card" role="tabpanel">
