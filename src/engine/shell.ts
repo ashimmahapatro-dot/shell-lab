@@ -629,7 +629,8 @@ const commands: Record<string, Handler> = {
       u.locked = false;
       return ok(`Unlocking password for user ${user}.\npasswd: Success.`);
     }
-    return fail("passwd: this lab supports -l and -u only", 1);
+    // No flag: set a password. The lab does not store it, so it only confirms the change.
+    return ok(`Changing password for user ${user}.\npasswd: all authentication tokens updated successfully.`);
   },
 
   id: (sh, args) => {

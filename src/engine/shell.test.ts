@@ -67,6 +67,11 @@ describe("ownership and groups", () => {
     expect(sh.run("groups ravi").output).toContain("qa");
   });
 
+  it("sets a password for a new user with passwd", () => {
+    sh.run("useradd asha");
+    expect(sh.run("passwd asha").output).toContain("all authentication tokens updated successfully");
+  });
+
   it("locks a password with passwd -l", () => {
     expect(sh.run("passwd -l ravi").status).toBe(0);
   });
