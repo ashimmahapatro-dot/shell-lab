@@ -166,6 +166,37 @@ function humanSize(bytes: number): string {
 
 /* ---------- command table ---------- */
 
+/** Simulated yum and dnf. Package names are fixed examples; nothing is installed. */
+function yumCmd(args: string[]): RunResult {
+  const sub = args[0];
+  const pkg = args[args.length - 1];
+  switch (sub) {
+    case "install":
+      return ok(`Installing: ${pkg}\nComplete! (simulated)`);
+    case "remove":
+    case "erase":
+      return ok(`Removing: ${pkg}\nComplete! (simulated)`);
+    case "update":
+      return ok("No packages marked for update (simulated)");
+    case "check-update":
+      return ok("");
+    case "list":
+      return ok("Installed Packages\nbash.x86_64  5.1.8-6.el9  @baseos");
+    case "info":
+      return ok(`Name        : ${pkg}\nVersion     : 1.0\nRepository  : @System`);
+    case "provides":
+      return ok(`${pkg}  : simulated package for ${pkg}`);
+    case "repolist":
+      return ok("repo id      repo name\nbaseos       BaseOS\nappstream    AppStream");
+    case "clean":
+      return ok("Cleaning repos: baseos appstream");
+    case "deplist":
+      return ok(`package: ${pkg}\n  dependency: libc.so.6`);
+    default:
+      return fail(`yum: unknown command '${sub ?? ""}'. Try install, remove, update, list, info, provides, repolist, clean.`, 1);
+  }
+}
+
 const commands: Record<string, Handler> = {
   help: () => ok(Object.keys(commands).sort().join("  ")),
 
@@ -250,7 +281,9 @@ const commands: Record<string, Handler> = {
       }
     }
     const matched = lines.filter(({ text }) => {
-      const hit = flags.has("i") ? text.toLowerCase().includes(pattern.toLowerCase()) : text.includes(pattern);
+      let hit: boolean;
+      if (flags.has("E")) hit = new RegExp(pattern, flags.has("i") ? "i" : "").test(text);
+      else hit = flags.has("i") ? text.toLowerCase().includes(pattern.toLowerCase()) : text.includes(pattern);
       return flags.has("v") ? !hit : hit;
     });
     const out = matched.map(({ name, text }) => (name ? `${name}:${text}` : text));
@@ -845,6 +878,254 @@ const commands: Record<string, Handler> = {
     }
     return ok();
   },
+
+  sudo: (sh, args, stdin) => {
+    const [name, ...rest] = args;
+    if (!name) return fail("usage: sudo <command>", 1);
+    const handler = commands[name];
+    if (!handler) return fail(`sudo: ${name}: command not found`, 1);
+    return handler(sh, rest, stdin);
+  },
+
+  su: () => fail("su: switching users is not simulated in this lab. Use sudo <command> to run as root.", 1),
+
+  umask: () => ok("0022"),
+
+  ifconfig: () =>
+    ok(
+      [
+        "eth0: flags=4163<UP,BROADCAST,RUNNING,MULTICAST>  mtu 1500",
+        "        inet 192.168.1.5  netmask 255.255.255.0  broadcast 192.168.1.255",
+        "        ether 00:50:56:aa:bb:cc  txqueuelen 1000",
+        "lo: flags=73<UP,LOOPBACK,RUNNING>  mtu 65536",
+        "        inet 127.0.0.1  netmask 255.0.0.0",
+      ].join("\n"),
+    ),
+
+  ip: (_sh, args) => {
+    if (args[0] === "addr" || args[0] === "a") {
+      return ok(
+        [
+          "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536",
+          "    inet 127.0.0.1/8 scope host lo",
+          "2: eth0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500",
+          "    inet 192.168.1.5/24 brd 192.168.1.255 scope global eth0",
+        ].join("\n"),
+      );
+    }
+    return fail("Usage: ip addr", 1);
+  },
+
+  ping: (_sh, args) => {
+    const countIdx = args.indexOf("-c");
+    const count = countIdx >= 0 ? Math.max(1, Number(args[countIdx + 1]) || 1) : 3;
+    const host = args.filter((a, i) => !a.startsWith("-") && (countIdx < 0 || i !== countIdx + 1))[0];
+    if (!host) return fail("ping: usage error: Destination address required", 2);
+    const lines = [`PING ${host} (192.168.1.1) 56(84) bytes of data.`];
+    for (let i = 1; i <= count; i++) {
+      lines.push(`64 bytes from ${host} (192.168.1.1): icmp_seq=${i} ttl=64 time=0.${40 + i} ms`);
+    }
+    lines.push(`--- ${host} ping statistics ---`, `${count} packets transmitted, ${count} received, 0% packet loss`);
+    return ok(lines.join("\n"));
+  },
+
+  mount: () => ok("/dev/sda1 on / type xfs (rw,relatime)"),
+
+  umount: (_sh, args) => (args[0] ? ok() : fail("umount: usage: umount <mountpoint>", 1)),
+
+  systemctl: (_sh, args) => {
+    const [action, unit] = args;
+    if (!action) return fail("systemctl: no action given", 1);
+    if (action === "status") {
+      if (!unit) return ok("State: running");
+      return ok(`● ${unit}.service\n   Active: active (running)`);
+    }
+    if (["start", "stop", "restart", "enable", "disable"].includes(action)) {
+      return unit ? ok() : fail(`systemctl ${action}: unit name required`, 1);
+    }
+    return fail(`systemctl: unknown action '${action}'`, 1);
+  },
+
+  service: (_sh, args) => {
+    const [unit, action] = args;
+    if (!unit || !action) return fail("Usage: service <name> status|start|stop|restart", 2);
+    if (action === "status") return ok(`${unit} is running`);
+    if (["start", "stop", "restart"].includes(action)) return ok(`Redirecting to /bin/systemctl ${action} ${unit}.service`);
+    return fail(`Usage: service ${unit} status|start|stop|restart`, 2);
+  },
+
+  w: (sh) =>
+    ok(
+      [
+        ` ${sh.now().toTimeString().slice(0, 8)} up 3 days,  2:10,  1 user,  load average: 0.00, 0.01, 0.05`,
+        "USER     TTY      FROM             LOGIN@   IDLE",
+        "root     pts/0    192.168.1.5      09:10    0.00s",
+      ].join("\n"),
+    ),
+
+  reboot: () => ok("reboot is not simulated in this lab. Your session stays open."),
+
+  exit: () => ok("exit is disabled in this lab. Use clear to reset the screen."),
+
+  clear: () => ok(""),
+
+  alias: (_sh, args) => ok(args.length ? "" : "alias ll='ls -l'\nalias la='ls -A'"),
+
+  free: () =>
+    ok(
+      [
+        "              total        used        free      shared  buff/cache   available",
+        "Mem:        4001234      812345     2100000       12345      1088889     3000000",
+        "Swap:       2097148           0     2097148",
+      ].join("\n"),
+    ),
+
+  top: (sh) => {
+    const rows = sh.processes.map((p) => `${String(p.pid).padStart(5)} ${p.user.padEnd(9)} ${p.command}`);
+    return ok(
+      [
+        `top - ${sh.now().toTimeString().slice(0, 8)} up 3 days,  2:10,  1 user,  load average: 0.00, 0.01, 0.05`,
+        `Tasks: ${sh.processes.length} total`,
+        "  PID USER      COMMAND",
+        ...rows,
+      ].join("\n"),
+    );
+  },
+
+  dmesg: () => ok("[    0.000000] Linux version 5.14.0-362.el9.x86_64\n[    1.204311] eth0: link up"),
+
+  more: (sh, args, stdin) => (args.length ? commands.cat(sh, args, stdin) : ok(stdin ?? "")),
+
+  read: () => ok(""),
+
+  rev: (_sh, _args, stdin) => ok((stdin ?? "").split("\n").map((l) => [...l].reverse().join("")).join("\n")),
+
+  egrep: (sh, args, stdin) => commands.grep(sh, ["-E", ...args], stdin),
+
+  sh: () => ok("sh: starting a new shell is not simulated. Commands run directly in this lab."),
+
+  vi: () => ok("vi is a full-screen editor and is not simulated in this lab. Use echo or > to write files."),
+
+  vim: () => ok("vim is a full-screen editor and is not simulated in this lab. Use echo or > to write files."),
+
+  init: (_sh, args) => ok(args[0] ? `init ${args[0]}: switching runlevels is not simulated in this lab.` : "usage: init 0-6"),
+
+  runlevel: () => ok("N 5"),
+
+  chkconfig: () => ok("chkconfig is the RHEL 6 tool. On RHEL 9 use: systemctl enable <unit>."),
+
+  getenforce: () => ok("Enforcing"),
+
+  setenforce: () => ok("setenforce: simulated. SELinux mode is not changed in this lab."),
+
+  setsebool: () => ok("setsebool: simulated. No SELinux boolean was changed."),
+
+  restorecon: () => ok("restorecon: simulated. No file context was changed."),
+
+  "firewall-cmd": (_sh, args) => (args[0] === "--state" ? ok("running") : ok("firewall-cmd: simulated. No rule was changed.")),
+
+  iptables: () => ok("iptables: simulated. No rule was changed in this lab."),
+
+  exportfs: (_sh, args) => (args.includes("-v") ? ok("/srv/shared  *(rw,sync)") : ok("")),
+
+  fdisk: (_sh, args) =>
+    args[0] === "-l"
+      ? ok(
+          [
+            "Disk /dev/sda: 20 GiB, 21474836480 bytes, 41943040 sectors",
+            "Device     Boot   Start      End  Sectors Size Id Type",
+            "/dev/sda1  *       2048 41940991 41938944  20G 83 Linux",
+          ].join("\n"),
+        )
+      : ok("fdisk: interactive mode is not simulated. Use fdisk -l to list disks."),
+
+  lsblk: () => ok("NAME   SIZE TYPE MOUNTPOINT\nsda     20G disk\n└─sda1  20G part /"),
+
+  blkid: () => ok('/dev/sda1: UUID="6b1d9c2e-4a7f-4f2e-9d1a-3c5e8f2b7a10" TYPE="xfs"'),
+
+  dmidecode: () => ok("dmidecode: needs root hardware access. Simulated: System Information (virtual machine)."),
+
+  lsof: () => ok("COMMAND  PID USER  NAME\nsshd     812 root  TCP *:22 (LISTEN)"),
+
+  file: (sh, args) => {
+    const path = args[0];
+    if (!path) return fail("Usage: file <name>", 1);
+    const node = sh.fs.lookup(path);
+    if (!node) return fail(`${path}: cannot open (No such file or directory)`, 1);
+    if (node.type === "dir") return ok(`${path}: directory`);
+    if (node.type === "link") return ok(`${path}: symbolic link to ${node.target}`);
+    return ok(`${path}: ASCII text`);
+  },
+
+  lsattr: (sh, args) => ok(args.map((a) => `---------------- ${a}`).join("\n")),
+
+  chattr: () => ok("chattr: simulated. File attributes are not changed in this lab."),
+
+  getfacl: (sh, args) => {
+    const path = args[0];
+    if (!path) return fail("Usage: getfacl <file>", 1);
+    const node = sh.fs.lookup(path);
+    if (!node) return fail(`getfacl: ${path}: No such file or directory`, 1);
+    return ok([`# file: ${path}`, `# owner: ${node.owner}`, `# group: ${node.group}`, "user::rw-", "group::r--", "other::r--"].join("\n"));
+  },
+
+  setfacl: () => ok("setfacl: simulated. ACLs are not changed in this lab."),
+
+  visudo: () => ok("visudo: simulated. The sudoers file is not opened in this lab."),
+
+  chage: (_sh, args) => {
+    const user = args[args.length - 1];
+    if (args[0] === "-l" && user) return ok(`Last password change: Dec 01, 2026\nPassword expires: never\nAccount expires: never`);
+    return fail("chage: interactive mode is not simulated. Use chage -l <user>.", 1);
+  },
+
+  mkfs: () => ok("mkfs: simulated. No filesystem was created in this lab."),
+  "mkfs.ext4": () => ok("mkfs.ext4: simulated. No filesystem was created in this lab."),
+  "mkfs.xfs": () => ok("mkfs.xfs: simulated. No filesystem was created in this lab."),
+  mkswap: () => ok("mkswap: simulated. No swap area was created."),
+  swapon: () => ok("swapon: simulated. Swap is not changed in this lab."),
+  swapoff: () => ok("swapoff: simulated. Swap is not changed in this lab."),
+  dd: () => ok("dd: simulated. No data was copied in this lab."),
+  partprobe: () => ok("partprobe: simulated."),
+  partx: () => ok("partx: simulated."),
+  kpartx: () => ok("kpartx: simulated."),
+  e2fsck: () => ok("e2fsck: simulated. The filesystem was not checked."),
+  resize2fs: () => ok("resize2fs: simulated. No filesystem was resized."),
+  xfs_growfs: () => ok("xfs_growfs: simulated. No filesystem was resized."),
+
+  pvcreate: (_sh, args) => ok(args[0] ? `Physical volume "${args[0]}" successfully created. (simulated)` : "usage: pvcreate <device>"),
+  vgcreate: (_sh, args) => ok(args[0] ? `Volume group "${args[0]}" successfully created. (simulated)` : "usage: vgcreate <name> <device>"),
+  vgextend: () => ok("Volume group extended. (simulated)"),
+  lvcreate: (_sh, args) => ok(args.length ? "Logical volume created. (simulated)" : "usage: lvcreate -L <size> -n <name> <vg>"),
+  lvextend: () => ok("Size of logical volume extended. (simulated)"),
+  lvresize: () => ok("Size of logical volume resized. (simulated)"),
+  pvs: () => ok("PV         VG   Fmt  Attr PSize  PFree\n/dev/sdb  vg1  lvm2 a--  10.00g 4.00g"),
+  vgs: () => ok("VG  #PV #LV #SN Attr   VSize  VFree\nvg1   1   1   0 wz--n- 10.00g 4.00g"),
+  lvs: () => ok("LV   VG  Attr       LSize\nlv1  vg1 -wi-a----- 6.00g"),
+  lvdisplay: () => ok("--- Logical volume ---\nLV Path   /dev/vg1/lv1\nLV Size   6.00 GiB"),
+
+  rpm: (_sh, args) => {
+    const flag = args[0] ?? "";
+    if (flag === "-qa") return ok("bash-5.1.8-6.el9.x86_64\ncoreutils-8.32-34.el9.x86_64\nfindutils-4.8.0-5.el9.x86_64");
+    if (flag.startsWith("-q") && flag.includes("l") && args[1]) return ok(`/usr/bin/${args[1]}\n/usr/share/doc/${args[1]}`);
+    if (flag.startsWith("-q") && flag.includes("p") && args[1]) return ok(`libc.so.6()(64bit)\nglibc >= 2.34`);
+    if (flag.startsWith("-q") && args[1]) return ok(`${args[1]}-1.0-1.el9.x86_64`);
+    return fail("rpm: usage: rpm -qa | -q <pkg> | -ql <pkg> | -qpR <file>", 1);
+  },
+
+  yum: (_sh, args) => yumCmd(args),
+  dnf: (_sh, args) => yumCmd(args),
+
+  ssh: (_sh, args) => fail(`ssh: connect to host ${args[args.length - 1] ?? "host"} port 22: Connection refused (simulated: no remote host)`, 255),
+  scp: () => fail("scp: no remote host in this lab (simulated)", 1),
+  rsync: () => fail("rsync: no remote host in this lab (simulated)", 1),
+  ftp: () => fail("ftp: connect: Connection refused (simulated: no remote host)", 1),
+  "ssh-keygen": () => ok("Generating public/private rsa key pair (simulated). Key files are not written in this lab."),
+
+  nmcli: (_sh, args) =>
+    args[0] === "device" || args[0] === "dev"
+      ? ok("DEVICE  TYPE      STATE      CONNECTION\neth0    ethernet  connected  Wired connection 1\nlo      loopback  unmanaged  --")
+      : ok("nmcli: simulated. Use nmcli device to list interfaces."),
 
   man: (_sh, args) => fail(`No manual entry for ${args[0] ?? ""} in this lab. Use the notes page cited in the Commands panel.`, 16),
 };

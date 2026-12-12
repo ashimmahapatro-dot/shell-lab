@@ -126,7 +126,7 @@ export default function App() {
           <h1>Shell Lab</h1>
           <p>Practise the Linux commands from your notes. Every command runs in a sandbox.</p>
         </div>
-        <span className="badge">Sandbox</span>
+        <span className="badge">sandbox · no real system is touched</span>
       </header>
 
       <div className="layout">
@@ -186,7 +186,7 @@ export default function App() {
                 </div>
               </div>
               <p className="label">
-                Mission {missionIndex + 1} · {mission.notes}
+                Mission {missionIndex + 1} of {missions.length} · {mission.notes}
               </p>
               <h2>{mission.title}</h2>
               <p className="body">{mission.brief}</p>

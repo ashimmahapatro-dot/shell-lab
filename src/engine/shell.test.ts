@@ -168,11 +168,66 @@ describe("processes and logins", () => {
   });
 });
 
+describe("commands from the lecture videos", () => {
+  it("runs a command through sudo", () => {
+    expect(sh.run("sudo echo hi").output).toBe("hi");
+  });
+
+  it("prints the umask", () => {
+    expect(sh.run("umask").output).toBe("0022");
+  });
+
+  it("prints the requested number of ping replies", () => {
+    const lines = sh.run("ping -c 2 192.168.1.1").output.split("\n");
+    expect(lines.filter((l) => l.includes("icmp_seq")).length).toBe(2);
+  });
+
+  it("shows a unit status with systemctl", () => {
+    expect(sh.run("systemctl status sshd").output).toContain("sshd.service");
+  });
+
+  it("matches regular expressions with egrep", () => {
+    expect(sh.run("egrep 'ERROR|WARN' app.log | wc -l").output).toBe("4");
+  });
+
+  it("lists installed packages with rpm -qa", () => {
+    expect(sh.run("rpm -qa").output).toContain("bash-5.1.8");
+  });
+
+  it("answers yum install with a simulated success", () => {
+    expect(sh.run("yum install -y httpd").output).toContain("Complete!");
+  });
+
+  it("refuses ssh because there is no remote host", () => {
+    expect(sh.run("ssh 10.0.0.9").status).toBe(255);
+  });
+
+  it("shows the enforcing SELinux mode", () => {
+    expect(sh.run("getenforce").output).toBe("Enforcing");
+  });
+
+  it("lists the disk partition with fdisk -l", () => {
+    expect(sh.run("fdisk -l").output).toContain("/dev/sda1");
+  });
+
+  it("lists the physical volumes with pvs", () => {
+    expect(sh.run("pvs").output).toContain("/dev/sdb");
+  });
+
+  it("reads file type with file", () => {
+    expect(sh.run("file app.log").output).toBe("app.log: ASCII text");
+  });
+
+  it("lists the eth0 address with ip addr", () => {
+    expect(sh.run("ip addr").output).toContain("192.168.1.5");
+  });
+});
+
 describe("errors", () => {
   it("returns 127 for an unknown command", () => {
-    const result = sh.run("ssh host");
+    const result = sh.run("frobnicate host");
     expect(result.status).toBe(127);
-    expect(result.output).toBe("bash: ssh: command not found");
+    expect(result.output).toBe("bash: frobnicate: command not found");
   });
 
   it("returns 1 when grep finds nothing", () => {
