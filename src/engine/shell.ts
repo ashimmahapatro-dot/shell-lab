@@ -170,7 +170,12 @@ function humanSize(bytes: number): string {
 
 type Stmt =
   | { kind: "cmd"; text: string }
-  | { kind: "if"; branches: { cond: string; body: Stmt[] }[]; otherwise: Stmt[] | null };
+  | { kind: "if"; branches: { cond: string; body: Stmt[] }[]; otherwise: Stmt[] | null }
+  | { kind: "for"; name: string; words: string; body: Stmt[] }
+  | { kind: "while"; cond: string; body: Stmt[] };
+
+/** A while loop stops after this many passes, so a bad loop cannot hang the page. */
+const MAX_LOOP = 1000;
 
 /** Build a tree of commands and if-blocks from ;-separated statement fragments. */
 export function parseScript(parts: string[]): Stmt[] {
@@ -181,6 +186,19 @@ export function parseScript(parts: string[]): Stmt[] {
       const p = parts[i];
       const word = p.split(/\s+/)[0];
       if (stops.includes(word)) return out;
+      if (word === "for" || word === "while") {
+        i++;
+        if (parts[i] === "do") i++;
+        const body = block(["done"]);
+        if (parts[i] === "done") i++;
+        if (word === "while") {
+          out.push({ kind: "while", cond: p.slice(5).trim(), body });
+        } else {
+          const m = p.match(/^for\s+([A-Za-z_]\w*)\s+in\s*(.*)$/);
+          out.push({ kind: "for", name: m ? m[1] : "", words: m ? m[2] : "", body });
+        }
+        continue;
+      }
       if (word === "if") {
         const branches: { cond: string; body: Stmt[] }[] = [];
         let otherwise: Stmt[] | null = null;
@@ -220,11 +238,53 @@ export function parseScript(parts: string[]): Stmt[] {
  * "then echo a" becomes ["then", "echo a"] and "if X then" becomes ["if X", "then"].
  */
 export function splitKeywords(piece: string): string[] {
-  const head = piece.match(/^(if|elif)\b(.*?)\s+then(?:\s+(.*))?$/);
-  if (head) return [`${head[1]}${head[2]}`, "then", ...(head[3] ? splitKeywords(head[3]) : [])];
-  const kw = piece.match(/^(then|else|fi)(?:\s+(.*))?$/);
+  const head = piece.match(/^(if|elif|for|while)\b(.*?)\s+(then|do)(?:\s+(.*))?$/);
+  if (head) return [`${head[1]}${head[2]}`, head[3], ...(head[4] ? splitKeywords(head[4]) : [])];
+  const kw = piece.match(/^(then|else|fi|do|done)(?:\s+(.*))?$/);
   if (kw) return [kw[1], ...(kw[2] ? splitKeywords(kw[2]) : [])];
   return [piece];
+}
+
+/** Evaluate + - * / % and parentheses on whole numbers. Returns NaN if the text is not valid. */
+export function evalArith(expr: string): number {
+  const s = expr.replace(/\s+/g, "");
+  let pos = 0;
+  const sum = (): number => {
+    let v = product();
+    while (s[pos] === "+" || s[pos] === "-") {
+      const op = s[pos++];
+      const r = product();
+      v = op === "+" ? v + r : v - r;
+    }
+    return v;
+  };
+  const product = (): number => {
+    let v = factor();
+    while (s[pos] === "*" || s[pos] === "/" || s[pos] === "%") {
+      const op = s[pos++];
+      const r = factor();
+      v = op === "*" ? v * r : op === "/" ? Math.trunc(v / r) : v % r;
+    }
+    return v;
+  };
+  const factor = (): number => {
+    if (s[pos] === "-") {
+      pos++;
+      return -factor();
+    }
+    if (s[pos] === "(") {
+      pos++;
+      const v = sum();
+      if (s[pos] === ")") pos++;
+      return v;
+    }
+    const m = s.slice(pos).match(/^\d+/);
+    if (!m) return NaN;
+    pos += m[0].length;
+    return Number(m[0]);
+  };
+  const result = sum();
+  return pos === s.length ? result : NaN;
 }
 
 /** Index of the ')' that closes the '(' at index open, or -1. */
@@ -1348,6 +1408,16 @@ export class Shell {
         continue;
       }
       if (ch === "$" && quote !== "'") {
+        if (line[i + 1] === "(" && line[i + 2] === "(") {
+          const end = findClose(line, i + 1);
+          if (end > 0) {
+            const expr = this.expand(line.slice(i + 3, end - 1)).replace(/[A-Za-z_]\w*/g, (name) => this.env[name] ?? "0");
+            const v = evalArith(expr);
+            out += Number.isNaN(v) ? "0" : String(v);
+            i = end;
+            continue;
+          }
+        }
         if (line[i + 1] === "(") {
           const end = findClose(line, i + 1);
           if (end > 0) {
@@ -1382,7 +1452,7 @@ export class Shell {
     if (trimmed === "") return ok();
     this.history.push(trimmed);
     if (trimmed.startsWith("#")) return ok();
-    if (splitTopLevel(trimmed, ";").length > 1 || /^if\b/.test(trimmed)) return this.execScript([trimmed]);
+    if (splitTopLevel(trimmed, ";").length > 1 || /^(if|for|while)\b/.test(trimmed)) return this.execScript([trimmed]);
     return this.exec(trimmed);
   }
 
@@ -1457,6 +1527,34 @@ export class Shell {
         const r = this.exec(s.text);
         if (r.output) out.push(r.output);
         status = r.status;
+        continue;
+      }
+      if (s.kind === "for") {
+        if (!s.name) {
+          out.push("bash: syntax error in for loop");
+          status = 2;
+          continue;
+        }
+        for (const word of tokenize(this.expand(s.words))) {
+          this.env[s.name] = word;
+          const r = this.execStmts(s.body);
+          out.push(...r.output);
+          status = r.status;
+        }
+        continue;
+      }
+      if (s.kind === "while") {
+        let passes = 0;
+        while (this.evalCond(s.cond)) {
+          if (++passes > MAX_LOOP) {
+            out.push(`bash: while: stopped after ${MAX_LOOP} passes`);
+            status = 1;
+            break;
+          }
+          const r = this.execStmts(s.body);
+          out.push(...r.output);
+          status = r.status;
+        }
         continue;
       }
       let ran = false;

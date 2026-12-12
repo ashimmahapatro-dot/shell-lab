@@ -3,7 +3,7 @@ import { createSession } from "./engine/seed";
 import { KNOWN_COMMANDS, type Shell } from "./engine/shell";
 
 import { missions } from "./missions";
-import { questions } from "./questions";
+import { questions, type QuestionType } from "./questions";
 import { CATALOG, GROUPS } from "./catalog";
 
 type Line = { text: string; kind: "prompt" | "out" | "err" | "info" };
@@ -46,8 +46,12 @@ export default function App() {
   const [tick, setTick] = useState(0);
   const [panel, setPanel] = useState<Panel>("guide");
   const [missionIndex, setMissionIndex] = useState(0);
+  const [qKind, setQKind] = useState<"all" | QuestionType>("all");
   const [qIndex, setQIndex] = useState(0);
-  const [answered, setAnswered] = useState<number | null>(null);
+  // The learner's answer to the current question: the picked option or true/false, or the typed command.
+  const [answered, setAnswered] = useState<{ ok: boolean; shown: string } | null>(null);
+  const [picked, setPicked] = useState<number | boolean | null>(null);
+  const [typed, setTyped] = useState("");
   const [recall, setRecall] = useState<number | null>(null);
   const [filter, setFilter] = useState("");
   const outRef = useRef<HTMLDivElement>(null);
@@ -56,7 +60,25 @@ export default function App() {
   const mission = missions[missionIndex];
   const missionDone = useMemo(() => mission.check(sh.fs), [mission, sh, tick]);
   const doneCount = useMemo(() => missions.filter((m) => m.check(sh.fs)).length, [sh, tick]);
-  const q = questions[qIndex];
+  const pool = qKind === "all" ? questions : questions.filter((x) => x.type === qKind);
+  const q = pool[qIndex % pool.length];
+
+  function resetQuestion(next: number) {
+    setQIndex(next);
+    setAnswered(null);
+    setPicked(null);
+    setTyped("");
+  }
+
+  /** Check a typed command in a fresh sandbox, so earlier practice cannot change the result. */
+  function checkCommand(command: string) {
+    if (q.type !== "command") return;
+    const sandbox = createSession();
+    const r = sandbox.run(command);
+    const ok = q.check(r.output, sandbox);
+    setTyped(command);
+    setAnswered({ ok, shown: r.output || "(no output)" });
+  }
 
   function scrollToEnd() {
     requestAnimationFrame(() => {
@@ -219,8 +241,9 @@ export default function App() {
                     the sandbox.
                   </li>
                   <li>
-                    Open <strong>Interview</strong>, choose an answer, then read the explanation and the notes page it
-                    comes from.
+                    Open <strong>Interview</strong>. Questions come in three types: multiple choice, true or false, and
+                    type the command, which runs in a fresh sandbox. Read the explanation and the notes page it comes
+                    from.
                   </li>
                   <li>
                     Read the <strong>Commands</strong> tab to see the notes page for each command, then check it in your
@@ -241,8 +264,9 @@ export default function App() {
                 <p>
                   A script is a text file of commands. Shell Lab runs it line by line. It supports <code>if</code>,{" "}
                   <code>elif</code> and <code>else</code>, <code>$(...)</code> to store a command's output, variables,
-                  and <code>$1</code> for the first argument. Loops (<code>for</code>, <code>while</code>) are not
-                  supported yet.
+                  and <code>$1</code> for the first argument. Loops work too: <code>for name in a b c; do ...; done</code>{" "}
+                  and <code>while [ ... ]; do ...; done</code>. <code>$((...))</code> does arithmetic. A while loop stops
+                  after 1000 passes so it cannot hang the page.
                 </p>
                 <pre>
                   <code>{SCRIPT_EXAMPLE}</code>
@@ -346,33 +370,112 @@ export default function App() {
           {panel === "interview" && (
             <div className="card" role="tabpanel">
               <p className="label">Mock interview</p>
-              <p className="body">{q.question}</p>
-              <div className="options">
-                {q.options.map((opt, i) => (
+              <div className="row" role="group" aria-label="Question type">
+                {(
+                  [
+                    ["all", "All"],
+                    ["choice", "Multiple choice"],
+                    ["truefalse", "True or false"],
+                    ["command", "Type the command"],
+                  ] as const
+                ).map(([value, label]) => (
                   <button
-                    key={opt}
+                    key={value}
                     type="button"
-                    className={answered === null ? "" : i === q.answer ? "right" : answered === i ? "wrong" : ""}
-                    onClick={() => setAnswered(i)}
+                    className={qKind === value ? "active" : ""}
+                    aria-pressed={qKind === value}
+                    onClick={() => {
+                      setQKind(value);
+                      resetQuestion(0);
+                    }}
                   >
-                    {opt}
+                    {label}
                   </button>
                 ))}
               </div>
+              <p className="body">{q.question}</p>
+
+              {q.type === "choice" && (
+                <div className="options">
+                  {q.options.map((opt, i) => (
+                    <button
+                      key={opt}
+                      type="button"
+                      disabled={answered !== null}
+                      className={
+                        answered === null ? "" : i === q.answer ? "right" : picked === i ? "wrong" : ""
+                      }
+                      onClick={() => {
+                        setPicked(i);
+                        setAnswered({ ok: i === q.answer, shown: opt });
+                      }}
+                    >
+                      {opt}
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {q.type === "truefalse" && (
+                <div className="options">
+                  {[true, false].map((value) => (
+                    <button
+                      key={String(value)}
+                      type="button"
+                      disabled={answered !== null}
+                      className={
+                        answered === null ? "" : value === q.answer ? "right" : picked === value ? "wrong" : ""
+                      }
+                      onClick={() => {
+                        setPicked(value);
+                        setAnswered({ ok: value === q.answer, shown: value ? "True" : "False" });
+                      }}
+                    >
+                      {value ? "True" : "False"}
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {q.type === "command" && (
+                <form
+                  className="typed"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    const command = (e.currentTarget.elements.namedItem("answer") as HTMLInputElement).value.trim();
+                    if (command) checkCommand(command);
+                  }}
+                >
+                  <input
+                    name="answer"
+                    aria-label="Your command"
+                    placeholder="type one command"
+                    autoComplete="off"
+                    spellCheck={false}
+                    defaultValue=""
+                    key={`${qIndex}-${qKind}`}
+                    disabled={answered !== null}
+                  />
+                  <button type="submit" disabled={answered !== null}>
+                    Check
+                  </button>
+                  <p className="fine">Hint: {q.hint}</p>
+                  {answered && (
+                    <p className="fine">
+                      You typed <code>{typed}</code>. Its output was <code>{answered.shown}</code>.
+                    </p>
+                  )}
+                </form>
+              )}
+
               {answered !== null && (
-                <p className={answered === q.answer ? "status ok" : "status bad"}>
-                  {answered === q.answer ? "Correct. " : "Not quite. "}
+                <p className={answered.ok ? "status ok" : "status bad"}>
+                  {answered.ok ? "Correct. " : "Not quite. "}
                   {q.explain} Source: notes {q.page}.
                 </p>
               )}
               <div className="row">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setAnswered(null);
-                    setQIndex((i) => (i + 1) % questions.length);
-                  }}
-                >
+                <button type="button" onClick={() => resetQuestion(qIndex + 1)}>
                   Next question
                 </button>
               </div>

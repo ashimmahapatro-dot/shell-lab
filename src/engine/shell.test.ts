@@ -276,6 +276,30 @@ describe("shell scripting", () => {
   });
 });
 
+describe("loops and arithmetic", () => {
+  it("loops over a list with for", () => {
+    expect(sh.run("for i in 1 2 3; do echo $i; done").output).toBe("1\n2\n3");
+  });
+
+  it("repeats with while and a counter", () => {
+    expect(sh.run("i=0; while [ $i -lt 3 ]; do echo $i; i=$((i+1)); done").output).toBe("0\n1\n2");
+  });
+
+  it("loops inside a script file", () => {
+    sh.fs.writeFile("/root/loop.sh", "#!/bin/bash\nfor name in ravi asha\ndo\n  echo hello $name\ndone\n");
+    expect(sh.run("sh loop.sh").output).toBe("hello ravi\nhello asha");
+  });
+
+  it("calculates with $(( ))", () => {
+    expect(sh.run("echo $((2+3*4))").output).toBe("14");
+    expect(sh.run("echo $(( (2+3)*4 ))").output).toBe("20");
+  });
+
+  it("stops a runaway while loop", () => {
+    expect(sh.run("while [ 1 -eq 1 ]; do echo x; done").output).toContain("stopped after 1000 passes");
+  });
+});
+
 describe("errors", () => {
   it("returns 127 for an unknown command", () => {
     const result = sh.run("frobnicate host");
