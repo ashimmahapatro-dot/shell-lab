@@ -1,72 +1,187 @@
 import { describe, expect, it, beforeEach } from "vitest";
-import { VirtualFs } from "./fs";
-import { seedRoot, HOME } from "./seed";
-import { runLine, tokenize } from "./shell";
+import { createSession } from "./seed";
+import { applyMode, splitTopLevel, tokenize, type Shell } from "./shell";
+import { isGzip } from "./archive";
 
-let fs: VirtualFs;
+let sh: Shell;
 
 beforeEach(() => {
-  fs = new VirtualFs(seedRoot(), HOME);
+  sh = createSession(() => new Date(2026, 11, 12, 9, 30, 0));
 });
 
-describe("tokenize", () => {
+describe("parsing", () => {
   it("keeps double-quoted text as one word", () => {
     expect(tokenize('echo "hello linux"')).toEqual(["echo", "hello linux"]);
   });
+
+  it("does not split a pipe inside quotes", () => {
+    expect(splitTopLevel(`grep "a|b" x | wc -l`, "|")).toEqual([`grep "a|b" x`, "wc -l"]);
+  });
+
+  it("expands $? after a failing command", () => {
+    sh.run("ls /nowhere");
+    expect(sh.run("echo $?").output).toBe("2");
+  });
 });
 
-describe("navigation and listing", () => {
-  it("prints the working directory", () => {
-    expect(runLine(fs, "pwd").output).toBe(HOME);
+describe("chmod", () => {
+  it("applies octal modes", () => {
+    expect(applyMode(0o644, "770")).toBe(0o770);
   });
 
-  it("changes directory with relative paths", () => {
-    runLine(fs, "cd ..");
-    expect(fs.cwd).toBe("/home");
+  it("applies symbolic modes", () => {
+    expect(applyMode(0o644, "u+x")).toBe(0o744);
+    expect(applyMode(0o755, "go-x")).toBe(0o744);
   });
 
-  it("reports a missing directory with status 1", () => {
-    const result = runLine(fs, "cd nowhere");
-    expect(result.status).toBe(1);
-    expect(result.output).toContain("No such file or directory");
+  it("sets setgid with 2770 on a shared folder", () => {
+    expect(sh.run("chgrp devs /srv/shared/project").status).toBe(0);
+    expect(sh.run("chmod 2770 /srv/shared/project").status).toBe(0);
+    const ls = sh.run("ls -l /srv/shared").output;
+    expect(ls).toMatch(/drwxrws---/);
   });
 
-  it("shows permissions in ls -l", () => {
-    const line = runLine(fs, "ls -l").output.split("\n")[0];
-    expect(line.startsWith("-rw-r--r--")).toBe(true);
+  it("marks the sticky bit on /tmp", () => {
+    expect(sh.run("ls -ld /tmp").output).toMatch(/^drwxrwxrwt/);
+  });
+});
+
+describe("ownership and groups", () => {
+  it("lists groups for a user", () => {
+    expect(sh.run("groups ravi").output).toBe("ravi : ravi devs");
+  });
+
+  it("prints id with uid and gid", () => {
+    expect(sh.run("id ravi").output).toMatch(/^uid=1001\(ravi\) gid=1002\(ravi\)/);
+  });
+
+  it("creates a user with a home folder and a group", () => {
+    expect(sh.run("useradd asha").status).toBe(0);
+    expect(sh.run("id asha").status).toBe(0);
+    expect(sh.run("ls /home").output).toContain("asha");
+  });
+
+  it("adds a user to a group with usermod -aG", () => {
+    sh.run("groupadd qa");
+    sh.run("usermod -aG qa ravi");
+    expect(sh.run("groups ravi").output).toContain("qa");
+  });
+
+  it("locks a password with passwd -l", () => {
+    expect(sh.run("passwd -l ravi").status).toBe(0);
+  });
+
+  it("reads a group entry with getent", () => {
+    expect(sh.run("getent group devs").output).toContain("devs:x:1001:ravi,student");
   });
 });
 
 describe("pipes and redirection", () => {
   it("counts matching lines with grep and wc", () => {
-    expect(runLine(fs, "grep ERROR app.log | wc -l").output).toBe("3");
+    expect(sh.run("grep ERROR app.log | wc -l").output).toBe("3");
   });
 
   it("sorts and removes duplicate lines", () => {
-    expect(runLine(fs, "sort users.txt | uniq").output).toBe("asha\ndev\nravi");
+    expect(sh.run("sort users.txt | uniq").output).toBe("asha\ndev\nravi");
   });
 
   it("writes output to a file with >", () => {
-    const result = runLine(fs, "grep ERROR app.log | wc -l > errors.txt");
+    const result = sh.run("grep ERROR app.log | wc -l > errors.txt");
     expect(result.status).toBe(0);
-    expect(runLine(fs, "cat errors.txt").output).toBe("3");
+    expect(sh.run("cat errors.txt").output).toBe("3");
   });
 
   it("appends to a file with >>", () => {
-    runLine(fs, "echo first > log2.txt");
-    runLine(fs, "echo second >> log2.txt");
-    expect(runLine(fs, "cat log2.txt").output).toBe("first\nsecond");
+    sh.run("echo first > log2.txt");
+    sh.run("echo second >> log2.txt");
+    expect(sh.run("cat log2.txt").output).toBe("first\nsecond");
+  });
+
+  it("uses the status of the last pipeline stage", () => {
+    expect(sh.run("grep ZZZ app.log | wc -l").output).toBe("0");
+    expect(sh.run("grep ZZZ app.log | wc -l").status).toBe(0);
+  });
+});
+
+describe("links and inodes", () => {
+  it("shows inode numbers with ls -i", () => {
+    expect(sh.run("ls -i app.log").output).toMatch(/^\d+ app\.log$/);
+  });
+
+  it("creates a hard link that shares the inode", () => {
+    sh.run("ln app.log hard.log");
+    const a = sh.run("ls -i app.log").output.split(" ")[0];
+    const b = sh.run("ls -i hard.log").output.split(" ")[0];
+    expect(a).toBe(b);
+  });
+
+  it("creates a soft link that points to its target", () => {
+    sh.run("ln -s /var/log/secure secure.link");
+    expect(sh.run("cat secure.link").output).toContain("Failed password");
+    expect(sh.run("ls -l secure.link").output).toContain("-> /var/log/secure");
+  });
+});
+
+describe("archives", () => {
+  it("creates and lists a tar archive", () => {
+    sh.run("mkdir aritdir");
+    sh.run("echo hi > aritdir/a.txt");
+    expect(sh.run("tar -cvf li.tar aritdir").status).toBe(0);
+    expect(sh.run("tar -tvf li.tar").output).toContain("aritdir/a.txt");
+  });
+
+  it("gzips a file and reads it back with zcat", () => {
+    expect(sh.run("gzip yy").status).toBe(0);
+    expect(sh.run("ls yy").status).toBe(2);
+    const gz = sh.fs.lookup("/root/yy.gz");
+    expect(gz && gz.type === "file" && isGzip(gz.content)).toBe(true);
+    expect(sh.run("zcat yy.gz").output).toContain("hello linux");
+  });
+
+  it("refuses zcat on a zip archive", () => {
+    sh.run("zip guru.zip app.log");
+    expect(sh.run("zcat guru.zip").status).toBe(1);
+  });
+
+  it("lists a zip with unzip -l", () => {
+    sh.run("zip compr.zip app.log");
+    expect(sh.run("unzip -l compr.zip").output).toContain("1 file");
+  });
+});
+
+describe("processes and logins", () => {
+  it("lists processes with ps", () => {
+    expect(sh.run("ps -eaf").output).toContain("sshd");
+  });
+
+  it("kills a process by pid and removes it", () => {
+    expect(sh.run("kill -9 2388").status).toBe(0);
+    expect(sh.run("kill 2388").status).toBe(1);
+  });
+
+  it("reads failed password attempts from /var/log/secure", () => {
+    expect(sh.run("grep 'Failed password' /var/log/secure | wc -l").output).toBe("2");
+  });
+
+  it("shows the last login with last -n 1", () => {
+    expect(sh.run("last -n 1").output.split("\n")[0]).toContain("root");
   });
 });
 
 describe("errors", () => {
   it("returns 127 for an unknown command", () => {
-    const result = runLine(fs, "ssh host");
+    const result = sh.run("ssh host");
     expect(result.status).toBe(127);
-    expect(result.output).toBe("ssh: command not found");
+    expect(result.output).toBe("bash: ssh: command not found");
   });
 
   it("returns 1 when grep finds nothing", () => {
-    expect(runLine(fs, "grep ZZZ app.log").status).toBe(1);
+    expect(sh.run("grep ZZZ app.log").status).toBe(1);
+  });
+
+  it("reports a missing directory for cd", () => {
+    const result = sh.run("cd nowhere");
+    expect(result.status).toBe(1);
+    expect(result.output).toContain("No such file or directory");
   });
 });
