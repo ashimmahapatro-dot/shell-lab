@@ -1,6 +1,6 @@
 # Shell Lab
 
-**Practise Linux commands in your browser. Nothing to install, and nothing on your computer is changed.**
+**Practise Linux commands in your browser. Nothing to install, nothing on your computer is changed, and it works offline.**
 
 **[Open Shell Lab](https://ashimmahapatro-dot.github.io/shell-lab/)**
 
@@ -30,6 +30,18 @@ Shell Lab is a practice terminal for people preparing for RHEL Linux interviews 
 4. Press **Enter** to run it.
 
 You are logged in as `root` in `/root`. A few sample files are ready to use: `app.log`, `users.txt`, `notes.txt` and `check.sh`.
+
+## Use it offline and on your phone
+
+Open Shell Lab once while you're online. Your browser saves the whole app, so after that it opens and works with no internet: the terminal, missions and all interview questions.
+
+To get it as an app on your home screen:
+
+- **Android (Chrome):** open the site, tap the **⋮** menu, then **Add to Home screen** or **Install app**.
+- **iPhone or iPad (Safari):** open the site, tap **Share**, then **Add to Home Screen**.
+- **Computer (Chrome or Edge):** click the install icon at the right of the address bar.
+
+It then opens in its own window, like any other app. When a new version is published, it updates itself the next time you open it online.
 
 ## The four tabs
 
@@ -91,6 +103,7 @@ chmod +x hi.sh
 - `tail -f` does not follow a file live.
 - `fdisk` and `chage` do not ask questions interactively.
 - Anything you do is lost when you reload the page.
+- The very first visit needs the internet. Offline use starts after that.
 - Notes page numbers come from a research index of the notes. Not all of them have been checked against the notes PDF yet, so confirm before relying on a page number.
 
 ## Run it on your own computer
@@ -128,6 +141,8 @@ Shell Lab is a React and TypeScript app built with Vite. The "Linux machine" is 
 | `src/questions.ts` | Mock interview question bank |
 | `src/catalog.ts` | Command reference shown in the Commands tab |
 | `src/App.tsx`, `src/styles.css` | The page layout and design |
+| `vite.config.ts` | Build settings, including the offline app (PWA) setup |
+| `public/` | App icons for the home screen and browser tab |
 
 Every push to `main` runs the tests, builds the site and publishes it to GitHub Pages (see `.github/workflows/deploy.yml`).
 
