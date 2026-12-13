@@ -4,6 +4,16 @@ export type User = {
   gid: number;
   home: string;
   locked: boolean;
+  /** Login shell, field 7 of /etc/passwd. */
+  shell: string;
+  /** Comment (GECOS), field 5 of /etc/passwd. */
+  comment: string;
+  /** false until passwd sets a password; /etc/shadow then shows !! (notes p.27). */
+  hasPassword: boolean;
+  /** Account expiry date as YYYY-MM-DD, or "" for never (chage -E). */
+  expires: string;
+  /** Maximum password age in days (chage -M). 99999 means never. */
+  maxDays: number;
 };
 
 export type Group = {
@@ -11,6 +21,11 @@ export type Group = {
   gid: number;
   members: string[];
 };
+
+/** Days since 1970-01-01 for a YYYY-MM-DD date, as /etc/shadow stores it. */
+function daysSinceEpoch(date: string): number {
+  return Math.floor(Date.parse(`${date}T00:00:00Z`) / 86400000);
+}
 
 /** A simple /etc/passwd and /etc/group model for the lab. */
 export class Accounts {
@@ -28,10 +43,41 @@ export class Accounts {
     return g;
   }
 
-  addUser(name: string, uid: number, gid: number, home: string): User {
-    const u: User = { name, uid, gid, home, locked: false };
+  addUser(name: string, uid: number, gid: number, home: string, shell = "/bin/bash"): User {
+    const u: User = { name, uid, gid, home, locked: false, shell, comment: "", hasPassword: false, expires: "", maxDays: 99999 };
     this.users[name] = u;
     return u;
+  }
+
+  /** /etc/passwd text, one line per user: name:x:uid:gid:comment:home:shell. */
+  passwdText(): string {
+    return Object.values(this.users)
+      .sort((a, b) => a.uid - b.uid)
+      .map((u) => `${u.name}:x:${u.uid}:${u.gid}:${u.comment}:${u.home}:${u.shell}`)
+      .join("\n") + "\n";
+  }
+
+  /** /etc/group text: name:x:gid:members. */
+  groupText(): string {
+    return Object.values(this.groups)
+      .sort((a, b) => a.gid - b.gid)
+      .map((g) => `${g.name}:x:${g.gid}:${g.members.join(",")}`)
+      .join("\n") + "\n";
+  }
+
+  /**
+   * /etc/shadow text. The lab stores no passwords, so a set password shows a
+   * placeholder instead of a hash. !! = no password set; a leading ! = locked.
+   */
+  shadowText(): string {
+    return Object.values(this.users)
+      .sort((a, b) => a.uid - b.uid)
+      .map((u) => {
+        const pw = u.hasPassword ? "$6$(hash-not-stored-in-lab)" : "!!";
+        const field = u.locked ? `!${pw}` : pw;
+        return `${u.name}:${field}:20423:0:${u.maxDays}:7::${u.expires ? daysSinceEpoch(u.expires) : ""}:`;
+      })
+      .join("\n") + "\n";
   }
 
   nextUid(): number {

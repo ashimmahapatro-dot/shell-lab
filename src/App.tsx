@@ -1,12 +1,15 @@
 import { useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { createSession } from "./engine/seed";
 import { KNOWN_COMMANDS, type Shell } from "./engine/shell";
+import { firstDifference, suggest } from "./engine/suggest";
 
 import { missions } from "./missions";
-import { questions, TOPICS, type QuestionType, type Topic } from "./questions";
+import { checkCommand as checkTyped, questions, TOPICS, type QuestionType, type Topic } from "./questions";
 import { CATALOG, GROUPS } from "./catalog";
 
-type Line = { text: string; kind: "prompt" | "out" | "err" | "info" };
+type Line = { text: string; kind: "prompt" | "out" | "err" | "info" | "fix" };
+
+const AUTO_FIX_KEY = "shell-lab-autofix";
 type Panel = "guide" | "missions" | "commands" | "interview";
 
 const PANEL_LABELS: Record<Panel, string> = {
@@ -55,6 +58,9 @@ export default function App() {
   const [typed, setTyped] = useState("");
   const [recall, setRecall] = useState<number | null>(null);
   const [filter, setFilter] = useState("");
+  /** Run a corrected command straight away (on by default), or wait for the Run it button. */
+  const [autoFix, setAutoFix] = useState(() => localStorage.getItem(AUTO_FIX_KEY) !== "off");
+  const [pendingFix, setPendingFix] = useState<string | null>(null);
   const outRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
@@ -83,11 +89,28 @@ export default function App() {
   /** Check a typed command in a fresh sandbox, so earlier practice cannot change the result. */
   function checkCommand(command: string) {
     if (!q || q.type !== "command") return;
-    const sandbox = createSession();
-    const r = sandbox.run(command);
-    const ok = q.check(r.output, sandbox);
+    const { ok, output } = checkTyped(q, command);
     setTyped(command);
-    setAnswered({ ok, shown: r.output || "(no output)" });
+    setAnswered({ ok, shown: output });
+    if (!ok) showCorrectAnswer(q.sample);
+  }
+
+  /**
+   * After a wrong command answer, run the correct command in a fresh sandbox and print it
+   * in the terminal, so the learner sees what it does. It is added to the history (Up key).
+   */
+  function showCorrectAnswer(sample: string) {
+    const sandbox = createSession();
+    const result = sandbox.run(sample);
+    const number = pool.length > 0 ? (qIndex % pool.length) + 1 : 0;
+    const next: Line[] = [
+      { text: `# Correct answer for question ${number}, run in a fresh sandbox:`, kind: "fix" },
+      { text: `root@rhel:~# ${sample}`, kind: "prompt" },
+      ...outputLines(result.output, result.status),
+    ];
+    sh.history.push(sample);
+    setLines((prev) => [...prev, ...next]);
+    scrollToEnd();
   }
 
   function scrollToEnd() {
@@ -96,17 +119,38 @@ export default function App() {
     });
   }
 
+  function outputLines(output: string, status: number): Line[] {
+    return output ? output.split("\n").map((l) => ({ text: l, kind: status === 0 ? "out" : "err" })) : [];
+  }
+
+  /** Run one command in the live shell and return its terminal lines. */
+  function runLines(cmd: string): { lines: Line[]; status: number } {
+    const lines: Line[] = [{ text: `root@rhel:${promptPath(sh)}# ${cmd}`, kind: "prompt" }];
+    const result = sh.run(cmd);
+    return { lines: [...lines, ...outputLines(result.output, result.status)], status: result.status };
+  }
+
   function submit(raw: string) {
     const cmd = raw.trim();
     if (!cmd) return;
-    const next: Line[] = [{ text: `root@rhel:${promptPath(sh)}# ${cmd}`, kind: "prompt" }];
+    setPendingFix(null);
     if (cmd === "clear") {
       setLines([]);
     } else {
-      const result = sh.run(cmd);
-      if (result.output) {
-        for (const l of result.output.split("\n")) {
-          next.push({ text: l, kind: result.status === 0 ? "out" : "err" });
+      const first = runLines(cmd);
+      const next = [...first.lines];
+      // Offer a correction once. A corrected command is never corrected again.
+      const s = suggest(cmd, first.status, KNOWN_COMMANDS);
+      if (s) {
+        const source = s.page ? ` (notes ${s.page})` : "";
+        if (s.kind === "tip") {
+          next.push({ text: `Tip: ${s.reason}${source} Next time: ${s.command}`, kind: "fix" });
+        } else if (autoFix) {
+          next.push({ text: `Did you mean: ${s.command}  ${s.reason}${source} Running it:`, kind: "fix" });
+          next.push(...runLines(s.command).lines);
+        } else {
+          next.push({ text: `Did you mean: ${s.command}  ${s.reason}${source}`, kind: "fix" });
+          setPendingFix(s.command);
         }
       }
       setLines((prev) => [...prev, ...next]);
@@ -115,6 +159,23 @@ export default function App() {
     setRecall(null);
     setTick((t) => t + 1);
     scrollToEnd();
+  }
+
+  function runPendingFix() {
+    if (!pendingFix) return;
+    const { lines: more } = runLines(pendingFix);
+    setPendingFix(null);
+    setLines((prev) => [...prev, ...more]);
+    setTick((t) => t + 1);
+    scrollToEnd();
+    inputRef.current?.focus();
+  }
+
+  function toggleAutoFix() {
+    setAutoFix((on) => {
+      localStorage.setItem(AUTO_FIX_KEY, on ? "off" : "on");
+      return !on;
+    });
   }
 
   function complete() {
@@ -207,6 +268,16 @@ export default function App() {
               spellCheck={false}
             />
           </div>
+          <div className="term-foot">
+            <label className="fine">
+              <input type="checkbox" checked={autoFix} onChange={toggleAutoFix} /> Run corrected commands automatically
+            </label>
+            {pendingFix && (
+              <button type="button" onClick={runPendingFix}>
+                Run it: <code>{pendingFix}</code>
+              </button>
+            )}
+          </div>
         </section>
 
         <aside className="side">
@@ -253,7 +324,14 @@ export default function App() {
                   <li>
                     Open <strong>Interview</strong>. Questions come in three types: multiple choice, true or false, and
                     type the command, which runs in a fresh sandbox. Filter by type or topic, use Random question to
-                    mix them, and read the explanation and the notes page each one comes from.
+                    mix them, and read the explanation and the notes page each one comes from. When a typed command is
+                    wrong, the correct one is shown and run in the terminal so you can see what it does.
+                  </li>
+                  <li>
+                    Mistype a command, such as <code>sl</code> for <code>ls</code>, and the terminal suggests the
+                    right one and runs it. It also catches wrong forms from the notes, such as <code>zcat</code> on a
+                    .zip file. Untick <strong>Run corrected commands automatically</strong> to get a Run it button
+                    instead.
                   </li>
                   <li>
                     Read the <strong>Commands</strong> tab to see the notes page for each command, then check it in your
@@ -413,10 +491,10 @@ export default function App() {
                     resetQuestion(0);
                   }}
                 >
-                  <option value="all">All topics</option>
+                  <option value="all">All topics ({questions.filter((x) => qKind === "all" || x.type === qKind).length})</option>
                   {TOPICS.map((t) => (
                     <option key={t.value} value={t.value}>
-                      {t.label}
+                      {t.label} ({questions.filter((x) => x.topic === t.value && (qKind === "all" || x.type === qKind)).length})
                     </option>
                   ))}
                 </select>
@@ -501,6 +579,23 @@ export default function App() {
                       You typed <code>{typed}</code>. Its output was <code>{answered.shown}</code>.
                     </p>
                   )}
+                  {answered && !answered.ok && (() => {
+                    const diff = firstDifference(typed, q.sample);
+                    return (
+                      <div className="correct">
+                        <p>
+                          Correct command: <code>{q.sample}</code>
+                        </p>
+                        {diff && (
+                          <p className="fine">
+                            First difference: you typed <code>{diff.typed}</code> where the answer has{" "}
+                            <code>{diff.correct}</code>. Other forms can also be right; this one is checked.
+                          </p>
+                        )}
+                        <p className="fine">It ran in the terminal on the left. Press Up there to use it again.</p>
+                      </div>
+                    );
+                  })()}
                 </form>
               )}
 

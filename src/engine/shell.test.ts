@@ -350,3 +350,132 @@ describe("errors", () => {
     expect(result.output).toContain("No such file or directory");
   });
 });
+
+describe("grep options from the notes (p.120-124)", () => {
+  it("prints context lines after, before and around a match", () => {
+    expect(sh.run("grep -A1 WARN app.log").output).toBe("WARN latency above 200ms\nERROR auth failed for user ravi");
+    expect(sh.run("grep -B1 WARN app.log").output).toBe("ERROR timeout connecting to db\nWARN latency above 200ms");
+    expect(sh.run("grep -C 1 WARN app.log").output.split("\n")).toHaveLength(3);
+  });
+
+  it("separates groups of context lines with --", () => {
+    expect(sh.run("grep -A0 -B0 -n ERROR app.log").output).toContain("--");
+    expect(sh.run("grep -n -A1 retry app.log").output).toBe("3:INFO retry scheduled\n4-ERROR timeout connecting to db");
+  });
+
+  it("lists matching files with -l and searches folders with -r", () => {
+    expect(sh.run("grep -l ERROR app.log users.txt").output).toBe("app.log");
+    expect(sh.run("grep -r Failed /var/log").output).toContain("/var/log/secure:");
+    expect(sh.run("grep -rl ravi /var").output).toBe("/var/log/secure");
+  });
+
+  it("understands basic regular expressions", () => {
+    expect(sh.run("grep -c '[0-9]\\{3\\}' app.log").output).toBe("1");
+    expect(sh.run("grep '^ERROR' app.log | wc -l").output).toBe("3");
+    expect(sh.run("grep 'ms$' app.log").output).toBe("WARN latency above 200ms");
+    expect(sh.run("egrep 'WARN|retry' app.log | wc -l").output).toBe("2");
+  });
+});
+
+describe("output and error streams (p.125)", () => {
+  it("throws errors away with 2>/dev/null and keeps the status", () => {
+    const r = sh.run("cat nofile 2>/dev/null");
+    expect(r.output).toBe("");
+    expect(r.status).toBe(1);
+    expect(sh.run("echo $?").output).toBe("1");
+  });
+
+  it("throws normal output away with 1>/dev/null", () => {
+    expect(sh.run("cat app.log 1>/dev/null").output).toBe("");
+    expect(sh.run("cat /dev/null").output).toBe("");
+  });
+
+  it("saves errors to a file with 2>", () => {
+    sh.run("ls nofile 2> err.txt");
+    expect(sh.run("cat err.txt").output).toContain("No such file or directory");
+  });
+
+  it("still shows errors when only normal output is redirected", () => {
+    expect(sh.run("cat nofile > out.txt").output).toContain("No such file or directory");
+  });
+
+  it("hides command not found with 2>/dev/null", () => {
+    const r = sh.run("nosuchcmd 2>/dev/null");
+    expect(r.output).toBe("");
+    expect(r.status).toBe(127);
+  });
+});
+
+describe("ACLs (p.98-108)", () => {
+  it("adds a user entry, shows + in ls -l and lists it in getfacl", () => {
+    sh.run("touch acl.txt");
+    expect(sh.run("setfacl -m u:ravi:rw acl.txt").status).toBe(0);
+    expect(sh.run("ls -l acl.txt").output).toMatch(/^-rw-r--r--\+ /);
+    const out = sh.run("getfacl acl.txt").output;
+    expect(out).toContain("user:ravi:rw-");
+    expect(out).toContain("mask::rw-");
+  });
+
+  it("adds group entries and removes one or all entries", () => {
+    sh.run("touch acl.txt");
+    sh.run("setfacl -m g:devs:rw acl.txt");
+    expect(sh.run("getfacl acl.txt").output).toContain("group:devs:rw-");
+    sh.run("setfacl -m u:ravi:r acl.txt");
+    sh.run("setfacl -x u:ravi acl.txt");
+    expect(sh.run("getfacl acl.txt").output).not.toContain("user:ravi");
+    sh.run("setfacl -b acl.txt");
+    expect(sh.run("ls -l acl.txt").output).toMatch(/^-rw-r--r--\. /);
+  });
+
+  it("applies entries to a whole folder with -R", () => {
+    sh.run("mkdir -p proj/sub; touch proj/sub/a.txt");
+    sh.run("setfacl -R -m u:ravi:rwx proj");
+    expect(sh.run("getfacl proj/sub/a.txt").output).toContain("user:ravi:rwx");
+  });
+
+  it("rejects an unknown user", () => {
+    expect(sh.run("setfacl -m u:nobody99:rw app.log").status).not.toBe(0);
+  });
+});
+
+describe("file attributes (p.109-110)", () => {
+  it("blocks writes, chmod and rm on an immutable file", () => {
+    sh.run("touch lock.txt");
+    sh.run("chattr +i lock.txt");
+    expect(sh.run("lsattr lock.txt").output).toMatch(/^----i.* lock\.txt$/);
+    expect(sh.run("echo hi > lock.txt").output).toContain("Operation not permitted");
+    expect(sh.run("chmod 666 lock.txt").output).toContain("Operation not permitted");
+    expect(sh.run("rm lock.txt").output).toContain("Operation not permitted");
+    sh.run("chattr -i lock.txt");
+    expect(sh.run("rm lock.txt").status).toBe(0);
+  });
+
+  it("lets an append-only file grow with >> but not be overwritten with >", () => {
+    sh.run("echo one > log.txt");
+    sh.run("chattr +a log.txt");
+    expect(sh.run("echo two >> log.txt").status).toBe(0);
+    expect(sh.run("echo three > log.txt").output).toContain("Operation not permitted");
+    expect(sh.run("cat log.txt").output).toBe("one\ntwo");
+  });
+});
+
+describe("usermod -G and -aG (p.46-47, p.82)", () => {
+  it("appends a group with -aG and keeps the old ones", () => {
+    sh.run("usermod -aG student ravi");
+    const g = sh.run("groups ravi").output;
+    expect(g).toContain("student");
+    expect(g).toContain("devs");
+  });
+
+  it("replaces the secondary groups with -G alone", () => {
+    sh.run("usermod -G student ravi");
+    const g = sh.run("groups ravi").output;
+    expect(g).toContain("student");
+    expect(g).not.toContain("devs");
+  });
+
+  it("accepts a comma-separated list", () => {
+    sh.run("usermod -aG student,devs ravi");
+    expect(sh.run("groups ravi").output).toMatch(/devs.*student|student.*devs/);
+  });
+});

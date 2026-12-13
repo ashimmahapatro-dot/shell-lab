@@ -96,6 +96,8 @@ export function createSession(now?: () => Date): Shell {
       shells: file(["/bin/sh", "/bin/bash", "/sbin/nologin", "/usr/bin/tcsh", "/bin/tcsh", "/bin/csh"].join("\n") + "\n"),
     }),
     tmp: dir({}, "root", "root", 0o1777),
+    // /dev/null: reads give nothing, writes are thrown away (notes p.125).
+    dev: dir({ null: file("", "root", "root", 0o666) }),
   });
 
   // Root's own home is /root; the tree above keeps it at the top level.

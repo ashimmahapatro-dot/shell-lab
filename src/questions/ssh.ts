@@ -1,0 +1,60 @@
+import { anyOrder, choice, fileText, lastLine, modeOf, run, tf, typed, type Question } from "./types";
+
+/* ssh questions. Each cites a notes page from the research index. */
+export const ssh: Question[] = [
+  {
+    type: "choice",
+    topic: "ssh",
+    question: "How do you allow only jan23 to log in over SSH?",
+    options: [
+      "Add AllowUsers jan23 to sshd_config, then restart sshd",
+      "Add DenyUsers jan23 to sshd_config",
+      "chmod jan23 /etc/ssh",
+    ],
+    answer: 0,
+    explain: "AllowUsers lists the only accepted users. Other users, including root, are refused.",
+    page: "p.69",
+  },
+  {
+    type: "choice",
+    topic: "ssh",
+    question: "Which command copies a file to a remote server over SSH?",
+    options: ["scp", "cp", "ssh-keygen"],
+    answer: 0,
+    explain: "scp copies over SSH. cp copies only on the local machine.",
+    page: "p.113",
+  },
+  {
+    type: "choice",
+    topic: "ssh",
+    question: "What does rsync -a mean?",
+    options: [
+      "Archive mode: recursive, keeps permissions and times",
+      "Copy all files, even unchanged ones",
+      "Ask before each copy",
+    ],
+    answer: 0,
+    explain: "-a is archive mode. The notes write it as 'all' (p.114), which is wrong. rsync sends only the changed parts.",
+    page: "p.114",
+  },
+  {
+    type: "truefalse",
+    topic: "ssh",
+    question: "rsync transfers only the changed parts of a file, but scp copies everything each time.",
+    answer: true,
+    explain: "True. That is the notes' point on p.113-114.",
+    page: "p.113-114",
+  },
+  choice("ssh", "p.69-70", "Which sshd_config line stops user ravi from logging in over SSH?", ["DenyUsers ravi", "AllowUsers ravi", "PermitRootLogin ravi", "DenyGroups ravi"], 0, "DenyUsers lists users who are refused. Restart sshd after the change."),
+  choice("ssh", "p.70", "Which sshd_config line refuses every member of group devs?", ["DenyGroups devs", "DenyUsers devs", "AllowGroups devs", "GroupLogin no"], 0, "DenyGroups works on groups."),
+  choice("ssh", "p.69", "After AllowUsers jan23, can root log in over SSH?", ["No, only jan23 can", "Yes, root is always allowed", "Only with a key", "Only from the console"], 0, "AllowUsers allows only the names listed."),
+  choice("ssh", "p.116", "Which command makes an SSH key pair?", ["ssh-keygen", "ssh-copy-id", "ssh-add -n", "sshd -k"], 0, "The notes use ssh-keygen -t rsa. ed25519 is the current choice."),
+  choice("ssh", "p.116-118", "Which command puts your public key on a server?", ["ssh-copy-id user@server", "scp id_rsa server:", "ssh-keygen -c", "ssh -k server"], 0, "ssh-copy-id adds the key to authorized_keys and creates ~/.ssh if needed."),
+  choice("ssh", "p.118", "What permission should ~/.ssh/authorized_keys have?", ["600", "777", "644 or more", "000"], 0, "The notes use 640, which works. 600 is the usual setting."),
+  choice("ssh", "p.118", "What permission should the ~/.ssh folder have?", ["700", "755", "777", "711"], 0, "Only the owner should use it."),
+  choice("ssh", "p.71", "What does PermitRootLogin no do?", ["Root cannot log in over SSH", "Root cannot log in at all", "Nobody can log in", "Root needs a key"], 0, "Only SSH logins are affected. The notes then use root SSH, which only works if this is reverted."),
+  choice("ssh", "p.69", "You changed sshd_config. How do you apply it on RHEL 9?", ["systemctl restart sshd", "source sshd_config", "reboot only", "sshd -apply"], 0, "The notes use service sshd restart, which also works."),
+  choice("ssh", "p.85", "Do AllowUsers and DenyUsers block console logins?", ["No, only SSH logins", "Yes, all logins", "Only for root", "Only after reboot"], 0, "They are sshd settings."),
+  tf("ssh", "p.117", "The server's ~/.ssh folder is created automatically when a client connects.", false, "ssh-keygen creates ~/.ssh on the client. On the server, create it or use ssh-copy-id."),
+  typed("ssh", "p.116", "Create an RSA SSH key pair.", "ssh-keygen with a type.", "ssh-keygen -t rsa", [/^ssh-keygen( -t (rsa|ed25519))?$/], "ssh-keygen -t rsa makes ~/.ssh/id_rsa and id_rsa.pub."),
+];

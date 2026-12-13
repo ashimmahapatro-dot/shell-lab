@@ -117,6 +117,11 @@ code, kbd { font-family: var(--mono); font-size: 0.92em; }
 .line.prompt { color: #d9c28a; }
 .line.info { color: var(--term-dim); }
 .line.err { color: #e8a08b; }
+.line.fix { color: #9fd3a6; }
+.term-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 6px 12px 10px; }
+.term-foot .fine { display: flex; align-items: center; gap: 6px; color: var(--term-dim); }
+.correct { margin: 8px 0 0; padding: 8px 10px; border-left: 3px solid var(--ok); background: rgba(0, 0, 0, 0.03); }
+.correct p { margin: 0 0 4px; }
 .term-input {
   display: flex;
   gap: 12px;

@@ -1,9 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { createSession } from "./engine/seed";
-import { questions, TOPICS, type CommandQ } from "./questions";
+import { checkCommand, questions, TOPICS, type CommandQ } from "./questions";
+
+const commandQs = questions.filter((q): q is CommandQ => q.type === "command");
 
 describe("interview question bank", () => {
-  it("has all three question types with enough questions to practise", () => {
+  it("has all three question types with plenty to practise", () => {
     const count = (t: string) => questions.filter((q) => q.type === t).length;
     expect(count("choice")).toBeGreaterThanOrEqual(40);
     expect(count("truefalse")).toBeGreaterThanOrEqual(20);
@@ -18,33 +19,38 @@ describe("interview question bank", () => {
     }
   });
 
-  it("every choice answer index is a real option", () => {
+  it("every choice answer index is a real option, and options are not repeated", () => {
     for (const q of questions) {
       if (q.type === "choice") {
         expect(q.answer, q.question).toBeGreaterThanOrEqual(0);
         expect(q.answer, q.question).toBeLessThan(q.options.length);
+        expect(new Set(q.options).size, q.question).toBe(q.options.length);
       }
     }
   });
 
   it("no two questions have the same text", () => {
-    const texts = questions.map((q) => q.question);
-    expect(new Set(texts).size).toBe(texts.length);
+    const texts = questions.map((q) => q.question.trim().toLowerCase());
+    const dupes = texts.filter((t, i) => texts.indexOf(t) !== i);
+    expect(dupes).toEqual([]);
   });
 
-  it("every command question's sample answer passes its own check in a fresh sandbox", () => {
-    const commands = questions.filter((q): q is CommandQ => q.type === "command");
-    for (const q of commands) {
-      const sandbox = createSession();
-      const r = sandbox.run(q.sample);
-      expect(q.check(r.output, sandbox), `${q.sample} -> ${JSON.stringify(r.output)}`).toBe(true);
-    }
+  it("every command question can be checked, by running it or by matching it", () => {
+    for (const q of commandQs) expect(Boolean(q.check) || Boolean(q.match), q.question).toBe(true);
   });
 
-  it("a wrong command does not pass the inode check", () => {
-    const q = questions.find((x): x is CommandQ => x.type === "command" && x.question.startsWith("Show the inode"))!;
-    const sandbox = createSession();
-    const r = sandbox.run("ls app.log");
-    expect(q.check(r.output, sandbox)).toBe(false);
+  it("every command question's correct command passes its own check", () => {
+    const failed = commandQs
+      .map((q) => ({ q, r: checkCommand(q, q.sample) }))
+      .filter((x) => !x.r.ok)
+      .map((x) => `${x.q.sample} -> ${JSON.stringify(x.r.output.slice(0, 200))}`);
+    expect(failed).toEqual([]);
+  });
+
+  it("a wrong command does not pass", () => {
+    const q = commandQs.find((x) => x.question.startsWith("Show the inode"))!;
+    expect(checkCommand(q, "ls app.log").ok).toBe(false);
+    // An empty-ish or unrelated command fails every question.
+    expect(commandQs.filter((x) => checkCommand(x, "pwd").ok).map((x) => x.question)).toEqual([]);
   });
 });

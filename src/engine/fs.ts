@@ -1,8 +1,15 @@
+/** One named ACL entry, as setfacl -m u:ravi:rw- or g:devs:r-- sets it. */
+export type AclEntry = { kind: "user" | "group"; name: string; perms: string };
+
 type Meta = {
   owner: string;
   group: string;
   mode: number;
   ino: number;
+  /** Named ACL entries. ls -l shows "+" when there are any. */
+  acl?: AclEntry[];
+  /** chattr attributes: "i" immutable, "a" append-only. */
+  attrs?: string;
 };
 
 export type FileNode = Meta & { type: "file"; content: string };
@@ -86,7 +93,12 @@ export class VirtualFs {
   ): string | null {
     const existing = this.lookup(path);
     if (existing && existing.type === "dir") return `${path}: Is a directory`;
+    // /dev/null swallows everything written to it.
+    if (this.normalize(path) === "/dev/null") return null;
     if (existing && existing.type === "file") {
+      // chattr +i blocks every write; chattr +a allows only appending (notes p.109-110).
+      if (existing.attrs?.includes("i")) return `${path}: Operation not permitted`;
+      if (existing.attrs?.includes("a") && !opts.append) return `${path}: Operation not permitted`;
       existing.content = opts.append ? existing.content + content : content;
       return null;
     }

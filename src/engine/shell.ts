@@ -1,4 +1,4 @@
-import { VirtualFs, type Node, type DirNode } from "./fs";
+import { VirtualFs, type Node, type DirNode, type AclEntry } from "./fs";
 import { Accounts, type Process } from "./accounts";
 import {
   collect,
@@ -52,8 +52,14 @@ export function splitTopLevel(line: string, sep: string): string[] {
 
 /** Split words, keeping quoted text together and removing the quote characters. */
 export function tokenize(segment: string): string[] {
-  const words: string[] = [];
+  return tokenizeWords(segment).map((w) => w.text);
+}
+
+/** Words of a command line; glob is true when the word has an unquoted *, ? or [. */
+export function tokenizeWords(segment: string): { text: string; glob: boolean }[] {
+  const words: { text: string; glob: boolean }[] = [];
   let cur = "";
+  let glob = false;
   let quote: string | null = null;
   let started = false;
   for (const ch of segment) {
@@ -64,16 +70,69 @@ export function tokenize(segment: string): string[] {
       quote = ch;
       started = true;
     } else if (/\s/.test(ch)) {
-      if (started) words.push(cur);
+      if (started) words.push({ text: cur, glob });
       cur = "";
+      glob = false;
       started = false;
     } else {
+      if (ch === "*" || ch === "?" || ch === "[") glob = true;
       cur += ch;
       started = true;
     }
   }
-  if (started) words.push(cur);
+  if (started) words.push({ text: cur, glob });
   return words;
+}
+
+/** Shell glob (* ? [abc] [a-z] [!a]) to a regex for one path part. */
+function globPartRegex(part: string): RegExp {
+  let re = "";
+  for (let i = 0; i < part.length; i++) {
+    const ch = part[i];
+    if (ch === "*") re += "[^/]*";
+    else if (ch === "?") re += "[^/]";
+    else if (ch === "[") {
+      const end = part.indexOf("]", i + 2);
+      if (end < 0) re += "\\[";
+      else {
+        let body = part.slice(i + 1, end);
+        if (body.startsWith("!")) body = "^" + body.slice(1);
+        re += `[${body.replace(/\\/g, "\\\\")}]`;
+        i = end;
+      }
+    } else re += ch.replace(/[.+^${}()|\]\\]/g, "\\$&");
+  }
+  return new RegExp(`^${re}$`);
+}
+
+/**
+ * Expand a glob word against the filesystem, as bash does: matches are sorted,
+ * hidden names need a leading dot in the pattern, and no match leaves the word as it is.
+ */
+export function expandGlob(fs: VirtualFs, word: string): string[] {
+  const absolute = word.startsWith("/");
+  const parts = word.split("/").filter((p, i) => p !== "" || i === 0);
+  let paths: string[] = [absolute ? "/" : ""];
+  for (const part of absolute ? parts.slice(1) : parts) {
+    const next: string[] = [];
+    const join = (base: string, name: string) => (base === "" ? name : base === "/" ? `/${name}` : `${base}/${name}`);
+    if (!/[*?[]/.test(part)) {
+      for (const base of paths) if (fs.lookup(join(base, part) || ".")) next.push(join(base, part));
+    } else {
+      const re = globPartRegex(part);
+      for (const base of paths) {
+        const dir = fs.lookup(base === "" ? "." : base);
+        if (!dir || dir.type !== "dir") continue;
+        for (const name of fs.entryNames(dir)) {
+          if (name.startsWith(".") && !part.startsWith(".")) continue;
+          if (re.test(name)) next.push(join(base, name));
+        }
+      }
+    }
+    paths = next;
+    if (paths.length === 0) return [word];
+  }
+  return paths.sort();
 }
 
 /* ---------- formatting ---------- */
@@ -96,7 +155,9 @@ function formatLong(name: string, node: Node, sh: Shell, withIno: boolean): stri
   const size = node.type === "file" ? node.content.length : node.type === "link" ? node.target.length : 4096;
   const link = node.type === "link" ? ` -> ${node.target}` : "";
   const ino = withIno ? `${node.ino} ` : "";
-  return `${ino}${modeString(node)}. 1 ${node.owner.padEnd(8)}${node.group.padEnd(8)}${String(size).padStart(6)} Dec 12 17:00 ${name}${link}`;
+  // "+" after the mode means the file has ACL entries; "." is the SELinux context mark.
+  const mark = node.acl && node.acl.length > 0 ? "+" : ".";
+  return `${ino}${modeString(node)}${mark} 1 ${node.owner.padEnd(8)}${node.group.padEnd(8)}${String(size).padStart(6)} Dec 12 17:00 ${name}${link}`;
 }
 
 function globToRegex(glob: string): RegExp {
@@ -149,6 +210,23 @@ function parseFlags(args: string[]): { flags: Set<string>; rest: string[] } {
     } else rest.push(a);
   }
   return { flags, rest };
+}
+
+/**
+ * Turn a grep basic regular expression into a JavaScript one.
+ * In basic syntax \+ \? \{ \} \| \( \) are special and + ? { } | ( ) are plain
+ * characters (notes p.121-122: [0-9]\+ and [0-9]\{3\}).
+ */
+function breToJs(p: string): string {
+  let out = "";
+  for (let i = 0; i < p.length; i++) {
+    const c = p[i];
+    if (c === "\\" && i + 1 < p.length) {
+      const n = p[++i];
+      out += "+?{}|()".includes(n) ? n : `\\${n}`;
+    } else out += "+?{}|()".includes(c) ? `\\${c}` : c;
+  }
+  return out;
 }
 
 function cloneNode(fs: VirtualFs, node: Node): Node {
@@ -441,7 +519,11 @@ const commands: Record<string, Handler> = {
   },
 
   cat: (sh, args, stdin) => {
-    if (args.length === 0) return ok(stdin ?? "");
+    const number = args.includes("-n");
+    args = args.filter((a) => a !== "-n");
+    const numbered = (t: string) =>
+      number ? t.replace(/\n$/, "").split("\n").map((l, i) => `${String(i + 1).padStart(6)}\t${l}`).join("\n") : t;
+    if (args.length === 0) return ok(numbered(stdin ?? ""));
     const chunks: string[] = [];
     for (const path of args) {
       const node = sh.fs.lookup(path);
@@ -449,7 +531,7 @@ const commands: Record<string, Handler> = {
       if (node.type !== "file") return fail(`cat: ${path}: Is a directory`);
       chunks.push(node.content);
     }
-    return ok(chunks.join("\n"));
+    return ok(numbered(chunks.join("\n")));
   },
 
   // tac: print lines last-first (the notes, p.6).
@@ -465,36 +547,90 @@ const commands: Record<string, Handler> = {
     return ok(args.join(" "));
   },
 
+  // grep with the options in the notes (p.120-124): -i -v -n -c -w -E, -A/-B/-C context, -l, -r.
   grep: (sh, args, stdin) => {
-    const { flags, rest } = parseFlags(args);
-    const [pattern, ...files] = rest;
+    const flags = new Set<string>();
+    const rest: string[] = [];
+    let after = 0;
+    let before = 0;
+    let contextGiven = false;
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i];
+      const ctx = a.match(/^-([ABC])(\d*)$/);
+      if (ctx) {
+        const n = Number(ctx[2] !== "" ? ctx[2] : args[++i]);
+        if (!Number.isInteger(n) || n < 0) return fail(`grep: ${args[i] ?? ""}: invalid context length argument`, 2);
+        contextGiven = true;
+        if (ctx[1] !== "B") after = n;
+        if (ctx[1] !== "A") before = n;
+      } else if (a.startsWith("-") && a.length > 1) {
+        for (const ch of a.slice(1)) flags.add(ch);
+      } else rest.push(a);
+    }
+    const [pattern, ...paths] = rest;
     if (pattern === undefined) return fail("Usage: grep [OPTION]... PATTERNS [FILE]...", 2);
-    let lines: { name?: string; text: string; num: number }[] = [];
-    if (files.length === 0) {
-      lines = (stdin ?? "").split("\n").map((text, i) => ({ text, num: i + 1 }));
-    } else {
-      for (const f of files) {
-        const node = sh.fs.lookup(f);
-        if (!node) return fail(`grep: ${f}: No such file or directory`, 2);
-        if (node.type !== "file") return fail(`grep: ${f}: Is a directory`, 2);
-        node.content.split("\n").forEach((text, i) => lines.push({ name: files.length > 1 ? f : undefined, text, num: i + 1 }));
+
+    let re: RegExp;
+    try {
+      const body = flags.has("E") ? pattern : breToJs(pattern);
+      re = new RegExp(flags.has("w") ? `\\b(?:${body})\\b` : body, flags.has("i") ? "i" : "");
+    } catch {
+      return fail(`grep: Invalid regular expression`, 2);
+    }
+
+    // Collect the inputs: stdin, named files, or (with -r) every file under a folder.
+    const recursive = flags.has("r") || flags.has("R");
+    const inputs: { name: string; text: string }[] = [];
+    const walk = (path: string, node: Node) => {
+      if (node.type === "file") inputs.push({ name: path, text: node.content });
+      else if (node.type === "dir") {
+        for (const [child, n] of Object.entries(node.children).sort(([x], [y]) => x.localeCompare(y))) {
+          walk(path === "." ? child : `${path.replace(/\/$/, "")}/${child}`, n);
+        }
+      }
+    };
+    if (paths.length === 0 && recursive) walk(".", sh.fs.lookup(".") as Node);
+    else if (paths.length === 0) inputs.push({ name: "(standard input)", text: stdin ?? "" });
+    for (const p of paths) {
+      const node = sh.fs.lookup(p);
+      if (!node) return fail(`grep: ${p}: No such file or directory`, 2);
+      if (node.type === "dir" && !recursive) return fail(`grep: ${p}: Is a directory`, 2);
+      walk(p, node);
+    }
+    const showName = !flags.has("h") && (inputs.length > 1 || recursive);
+
+    const out: string[] = [];
+    let total = 0;
+    let lastPrinted: { name: string; index: number } | null = null;
+    for (const { name, text } of inputs) {
+      const lines = text.replace(/\n$/, "").split("\n");
+      const hits = lines.map((l) => re.test(l) !== flags.has("v"));
+      const count = hits.filter(Boolean).length;
+      total += count;
+      if (flags.has("l")) {
+        if (count > 0) out.push(name);
+        continue;
+      }
+      if (flags.has("c")) {
+        out.push(showName ? `${name}:${count}` : String(count));
+        continue;
+      }
+      // Which lines to print: every hit plus its context.
+      const show = new Set<number>();
+      hits.forEach((h, i) => {
+        if (!h) return;
+        for (let j = Math.max(0, i - before); j <= Math.min(lines.length - 1, i + after); j++) show.add(j);
+      });
+      for (const i of [...show].sort((x, y) => x - y)) {
+        const gap = lastPrinted && (lastPrinted.name !== name || i > lastPrinted.index + 1);
+        if (contextGiven && gap) out.push("--");
+        const sep = hits[i] ? ":" : "-";
+        const prefix = (showName ? name + sep : "") + (flags.has("n") ? `${i + 1}${sep}` : "");
+        out.push(prefix + lines[i]);
+        lastPrinted = { name, index: i };
       }
     }
-    const escaped = pattern.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const wordRe = new RegExp(`\\b${escaped}\\b`, flags.has("i") ? "i" : "");
-    const matched = lines.filter(({ text }) => {
-      let hit: boolean;
-      if (flags.has("E")) hit = new RegExp(pattern, flags.has("i") ? "i" : "").test(text);
-      else if (flags.has("w")) hit = wordRe.test(text);
-      else hit = flags.has("i") ? text.toLowerCase().includes(pattern.toLowerCase()) : text.includes(pattern);
-      return flags.has("v") ? !hit : hit;
-    });
-    if (flags.has("c")) return ok(String(matched.length));
-    const out = matched.map(({ name, text, num }) => {
-      const prefix = [name, flags.has("n") ? String(num) : null].filter((x) => x !== null && x !== undefined);
-      return prefix.length ? `${prefix.join(":")}:${text}` : text;
-    });
-    return { output: out.join("\n"), status: out.length > 0 ? 0 : 1 };
+    return { output: out.join("\n"), status: total > 0 ? 0 : 1 };
   },
 
   wc: (sh, args, stdin) => {
@@ -524,16 +660,33 @@ const commands: Record<string, Handler> = {
   },
 
   sort: (sh, args, stdin) => {
-    const { flags, rest } = parseFlags(args);
+    const { flags } = parseFlags(args);
+    const kAt = args.findIndex((a) => a === "-k" || /^-[a-z]*k$/.test(a));
+    const files = args.filter((a, i) => !a.startsWith("-") && !(kAt >= 0 && i === kAt + 1));
     let text = stdin ?? "";
-    if (rest[0] !== undefined) {
-      const node = sh.fs.lookup(rest[0]);
-      if (!node) return fail(`sort: cannot read: ${rest[0]}: No such file or directory`, 2);
-      if (node.type !== "file") return fail(`sort: ${rest[0]}: Is a directory`, 2);
+    if (files[0] !== undefined) {
+      const node = sh.fs.lookup(files[0]);
+      if (!node) return fail(`sort: cannot read: ${files[0]}: No such file or directory`, 2);
+      if (node.type !== "file") return fail(`sort: ${files[0]}: Is a directory`, 2);
       text = node.content;
     }
-    const sorted = text.split("\n").filter((l) => l.length > 0).sort();
+    // -k N sorts by column N (notes p.22-23); its value lands in rest.
+    const kIdx = args.findIndex((a) => /^-[a-z]*k/.test(a));
+    const kAfter = kIdx >= 0 ? args[kIdx].replace(/^-[a-z]*k/, "") : "";
+    const kVal = kIdx >= 0 ? kAfter || args[kIdx + 1] : undefined;
+    const col = kVal ? Math.max(1, parseInt(kVal, 10) || 1) : 0;
+    const key = (l: string) => (col ? l.trim().split(/\s+/).slice(col - 1).join(" ") : l);
+    let sorted = text.split("\n").filter((l) => l.length > 0);
+    const numeric = flags.has("n");
+    sorted.sort((a, b) => {
+      if (numeric) {
+        const d = (parseFloat(key(a)) || 0) - (parseFloat(key(b)) || 0);
+        if (d !== 0) return d;
+      }
+      return key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : 0;
+    });
     if (flags.has("r")) sorted.reverse();
+    if (flags.has("u")) sorted = sorted.filter((l, i) => i === 0 || l !== sorted[i - 1]);
     return ok(sorted.join("\n"));
   },
 
@@ -545,7 +698,8 @@ const commands: Record<string, Handler> = {
       if (last && last.text === line) last.n++;
       else out.push({ n: 1, text: line });
     }
-    return ok(out.map((o) => (flags.has("c") ? `${String(o.n).padStart(7)} ${o.text}` : o.text)).join("\n"));
+    const kept = flags.has("d") ? out.filter((o) => o.n > 1) : flags.has("u") ? out.filter((o) => o.n === 1) : out;
+    return ok(kept.filter((o) => o.text !== "" || o.n > 0).map((o) => (flags.has("c") ? `${String(o.n).padStart(7)} ${o.text}` : o.text)).join("\n"));
   },
 
   head: (sh, args, stdin) => {
@@ -615,6 +769,9 @@ const commands: Record<string, Handler> = {
         return fail(`rm: cannot remove '${path}': No such file or directory`);
       }
       if (node.type === "dir" && !flags.has("r")) return fail(`rm: cannot remove '${path}': Is a directory`);
+      if (node.attrs?.includes("i") || node.attrs?.includes("a")) {
+        return fail(`rm: cannot remove '${path}': Operation not permitted`);
+      }
       sh.fs.remove(sh.fs.normalize(path));
     }
     return ok();
@@ -694,21 +851,55 @@ const commands: Record<string, Handler> = {
   },
 
   find: (sh, args) => {
+    // Tests from the notes (p.183-186): -name -iname -type -empty -size -perm -user -group -mtime -atime -ctime.
     const start = args[0] && !args[0].startsWith("-") ? args[0] : ".";
-    let name: string | null = null;
-    let type: string | null = null;
+    const tests: ((path: string, node: Node) => boolean)[] = [];
     for (let i = 0; i < args.length; i++) {
-      if (args[i] === "-name") name = args[++i] ?? null;
-      if (args[i] === "-type") type = args[++i] ?? null;
+      const a = args[i];
+      const v = args[i + 1];
+      if (a === "-name" || a === "-iname") {
+        const re = globToRegex(v ?? "");
+        const rx = a === "-iname" ? new RegExp(re.source, "i") : re;
+        tests.push((p) => rx.test(p.split("/").pop() ?? p));
+        i++;
+      } else if (a === "-type") {
+        tests.push((_p, n) => (v === "f" && n.type === "file") || (v === "d" && n.type === "dir") || (v === "l" && n.type === "link"));
+        i++;
+      } else if (a === "-empty") {
+        tests.push((_p, n) => (n.type === "file" && n.content.length === 0) || (n.type === "dir" && Object.keys(n.children).length === 0));
+      } else if (a === "-size") {
+        const m = /^([+-]?)(\d+)([ckMG]?)$/.exec(v ?? "");
+        if (!m) return fail(`find: invalid argument '${v}' to '-size'`, 1);
+        const unit = { c: 1, k: 1024, M: 1024 ** 2, G: 1024 ** 3, "": 512 }[m[3] as "c" | "k" | "M" | "G" | ""];
+        const n = Number(m[2]);
+        tests.push((_p, node) => {
+          if (node.type !== "file") return false;
+          const size = Math.ceil(node.content.length / unit);
+          return m[1] === "+" ? size > n : m[1] === "-" ? size < n : size === n;
+        });
+        i++;
+      } else if (a === "-perm") {
+        const all = (v ?? "").startsWith("-");
+        const want = parseInt((v ?? "").replace(/^[-/]/, ""), 8);
+        tests.push((_p, n) => (all ? (n.mode & want) === want : (n.mode & 0o7777) === want));
+        i++;
+      } else if (a === "-user" || a === "-group") {
+        tests.push((_p, n) => (a === "-user" ? n.owner : n.group) === v);
+        i++;
+      } else if (a === "-mtime" || a === "-atime" || a === "-ctime") {
+        // Every file in the lab was changed today (age 0 days).
+        const m = /^([+-]?)(\d+)$/.exec(v ?? "");
+        if (!m) return fail(`find: invalid argument '${v}' to '${a}'`, 1);
+        const n = Number(m[2]);
+        tests.push(() => (m[1] === "+" ? 0 > n : m[1] === "-" ? 0 < n : n === 0));
+        i++;
+      }
     }
     const root = sh.fs.lookup(start);
     if (!root) return fail(`find: '${start}': No such file or directory`, 1);
-    const re = name ? globToRegex(name) : null;
     const out: string[] = [];
     const walk = (path: string, node: Node) => {
-      const base = path.split("/").pop() ?? path;
-      const typeOk = !type || (type === "f" && node.type === "file") || (type === "d" && node.type === "dir") || (type === "l" && node.type === "link");
-      if (typeOk && (!re || re.test(base))) out.push(path);
+      if (tests.every((t) => t(path, node))) out.push(path);
       if (node.type === "dir") {
         for (const child of sh.fs.entryNames(node)) walk(`${path === "/" ? "" : path}/${child}`, node.children[child]);
       }
@@ -745,6 +936,7 @@ const commands: Record<string, Handler> = {
     for (const t of targets) {
       const node = sh.fs.lookup(t);
       if (!node) return fail(`chmod: cannot access '${t}': No such file or directory`);
+      if (node.attrs?.includes("i")) return fail(`chmod: changing permissions of '${t}': Operation not permitted`);
       const apply = (n: Node) => {
         const mode = applyMode(n.mode, spec);
         if (mode === null) return false;
@@ -794,12 +986,19 @@ const commands: Record<string, Handler> = {
   },
 
   useradd: (sh, args) => {
-    const name = args.filter((a) => !a.startsWith("-"))[0];
+    const name = args.filter((a, i) => !a.startsWith("-") && !["-G", "-s"].includes(args[i - 1]))[0];
     if (!name) return fail("useradd: no user name given", 2);
     if (sh.accounts.users[name]) return fail(`useradd: user '${name}' already exists`, 9);
     const gid = sh.accounts.groups[name] ? sh.accounts.groups[name].gid : sh.accounts.nextGid();
     if (!sh.accounts.groups[name]) sh.accounts.addGroup(name, gid);
-    sh.accounts.addUser(name, sh.accounts.nextUid(), gid, `/home/${name}`);
+    const opt = (f: string) => {
+      const i = args.indexOf(f);
+      return i >= 0 ? args[i + 1] : undefined;
+    };
+    const extra = (opt("-G") ?? "").split(",").filter(Boolean);
+    for (const g of extra) if (!sh.accounts.groups[g]) return fail(`useradd: group '${g}' does not exist`, 6);
+    sh.accounts.addUser(name, sh.accounts.nextUid(), gid, `/home/${name}`, opt("-s") ?? "/bin/bash");
+    for (const g of extra) sh.accounts.groups[g].members.push(name);
     sh.fs.mkdirp(`/home/${name}`, name, name);
     return ok();
   },
@@ -831,15 +1030,48 @@ const commands: Record<string, Handler> = {
     return ok();
   },
 
+  groupdel: (sh, args) => {
+    const name = args[0];
+    const g = name ? sh.accounts.groups[name] : undefined;
+    if (!g) return fail(`groupdel: group '${name ?? ""}' does not exist`, 6);
+    // A group that is some user's primary group cannot be removed (notes p.48).
+    const owner = Object.values(sh.accounts.users).find((u) => u.gid === g.gid);
+    if (owner) return fail(`groupdel: cannot remove the primary group of user '${owner.name}'`, 8);
+    delete sh.accounts.groups[name];
+    return ok();
+  },
+
+  groupmod: (sh, args) => {
+    const i = args.indexOf("-g");
+    const name = args[args.length - 1];
+    const g = sh.accounts.groups[name];
+    if (i < 0 || !args[i + 1]) return fail("groupmod: use groupmod -g <gid> <group> in this lab", 2);
+    if (!g) return fail(`groupmod: group '${name}' does not exist`, 6);
+    const gid = Number(args[i + 1]);
+    for (const u of Object.values(sh.accounts.users)) if (u.gid === g.gid) u.gid = gid;
+    g.gid = gid;
+    return ok();
+  },
+
   usermod: (sh, args) => {
     const { flags, rest } = parseFlags(args);
-    const hasAppend = flags.has("a") && flags.has("G");
-    if (hasAppend || flags.has("G")) {
-      const [group, user] = rest;
+    if (flags.has("G")) {
+      const [list, user] = rest;
       if (!sh.accounts.users[user]) return fail(`usermod: user '${user}' does not exist in /etc/passwd`, 6);
-      const g = sh.accounts.groups[group];
-      if (!g) return fail(`usermod: group '${group}' does not exist in /etc/group`, 6);
-      if (!g.members.includes(user)) g.members.push(user);
+      const wanted = (list ?? "").split(",").filter(Boolean);
+      for (const name of wanted) {
+        if (!sh.accounts.groups[name]) return fail(`usermod: group '${name}' does not exist`, 6);
+      }
+      // -G alone replaces the secondary groups; -aG appends (notes p.46-47, p.82).
+      if (!flags.has("a")) {
+        for (const g of Object.values(sh.accounts.groups)) {
+          if (!wanted.includes(g.name)) g.members = g.members.filter((m) => m !== user);
+        }
+      }
+      for (const name of wanted) {
+        const g = sh.accounts.groups[name];
+        if (!g.members.includes(user)) g.members.push(user);
+      }
       return ok();
     }
     if (flags.has("u")) {
@@ -849,7 +1081,23 @@ const commands: Record<string, Handler> = {
       u.uid = Number(uid);
       return ok();
     }
-    return fail("usermod: use -aG <group> <user> or -u <uid> <user> in this lab", 2);
+    const user = rest[rest.length - 1];
+    const u = sh.accounts.users[user];
+    const value = rest[0];
+    if (flags.has("c") || flags.has("d") || flags.has("s") || flags.has("g")) {
+      if (!u) return fail(`usermod: user '${user}' does not exist`, 6);
+      if (rest.length < 2) return fail("usermod: option needs a value", 2);
+      if (flags.has("c")) u.comment = value;
+      if (flags.has("d")) u.home = value;
+      if (flags.has("s")) u.shell = value;
+      if (flags.has("g")) {
+        const g = sh.accounts.groups[value];
+        if (!g) return fail(`usermod: group '${value}' does not exist`, 6);
+        u.gid = g.gid;
+      }
+      return ok();
+    }
+    return fail("usermod: options in this lab: -aG -G -g -u -c -d -s", 2);
   },
 
   gpasswd: (sh, args) => {
@@ -876,7 +1124,8 @@ const commands: Record<string, Handler> = {
       u.locked = false;
       return ok(`Unlocking password for user ${user}.\npasswd: Success.`);
     }
-    // No flag: set a password. The lab does not store it, so it only confirms the change.
+    // No flag: set a password. The lab does not store it; /etc/shadow stops showing !!.
+    u.hasPassword = true;
     return ok(`Changing password for user ${user}.\npasswd: all authentication tokens updated successfully.`);
   },
 
@@ -905,12 +1154,12 @@ const commands: Record<string, Handler> = {
     if (db === "passwd") {
       const list = key ? (sh.accounts.users[key] ? [sh.accounts.users[key]] : []) : Object.values(sh.accounts.users);
       if (list.length === 0) return fail("", 2);
-      return ok(list.map((u) => `${u.name}:x:${u.uid}:${u.gid}::${u.home}:/bin/bash`).join("\n"));
+      return ok(list.map((u) => `${u.name}:x:${u.uid}:${u.gid}:${u.comment}:${u.home}:${u.shell}`).join("\n"));
     }
     return fail("getent: only group and passwd are supported in this lab", 2);
   },
 
-  who: (sh) => ok(sh.logins.slice(0, 1).map((l) => l.replace(/\s+\(.*\)$/, "")).join("\n") || `${sh.user}  pts/0`),
+  who: (sh, args) => args.includes("-r") ? ok("         run-level 5  Dec 12 08:00") : ok(sh.logins.slice(0, 1).map((l) => l.replace(/\s+\(.*\)$/, "")).join("\n") || `${sh.user}  pts/0`),
 
   last: (sh, args) => {
     const { rest } = parseFlags(args);
@@ -921,6 +1170,16 @@ const commands: Record<string, Handler> = {
     if (Number.isFinite(limit)) lines = lines.slice(0, limit);
     lines.push("wtmp begins Dec  1 08:00:00 2026");
     return ok(lines.join("\n"));
+  },
+
+  readlink: (sh, args) => {
+    const { flags, rest } = parseFlags(args);
+    const path = rest[0];
+    if (!path) return fail("readlink: missing operand", 1);
+    const node = sh.fs.lookup(path, false);
+    if (!node) return fail("", 1);
+    if (flags.has("f")) return ok(sh.fs.normalize(node.type === "link" ? node.target : path));
+    return node.type === "link" ? ok(node.target) : fail("", 1);
   },
 
   history: (sh) => ok(sh.history.map((h, i) => `${String(i + 1).padStart(5)}  ${h}`).join("\n")),
@@ -1045,6 +1304,7 @@ const commands: Record<string, Handler> = {
       return ok(`Archive:  ${archive}\n  Length      Date    Time    Name\n---------  ---------- -----   ----\n${rows.join("\n")}\n---------                     -------\n${String(entries.length).padStart(9)}                     ${entries.length} file${entries.length === 1 ? "" : "s"}`);
     }
     if (flags.has("p")) {
+      if (!member) return ok(entries.filter((e) => e.kind !== "dir").map((e) => e.content).join(""));
       const hit = entries.find((e) => e.path === member);
       if (!hit) return fail(`unzip: cannot find ${member} in ${archive}`, 11);
       return ok(hit.content);
@@ -1203,15 +1463,27 @@ const commands: Record<string, Handler> = {
 
   umount: (_sh, args) => (args[0] ? ok() : fail("umount: usage: umount <mountpoint>", 1)),
 
-  systemctl: (_sh, args) => {
+  systemctl: (sh, args) => {
     const [action, unit] = args;
     if (!action) return fail("systemctl: no action given", 1);
     if (action === "status") {
       if (!unit) return ok("State: running");
       return ok(`● ${unit}.service\n   Active: active (running)`);
     }
-    if (["start", "stop", "restart", "enable", "disable"].includes(action)) {
-      return unit ? ok() : fail(`systemctl ${action}: unit name required`, 1);
+    if (action === "get-default") return ok(sh.defaultTarget);
+    if (action === "set-default") {
+      if (!unit || !/\.target$/.test(unit)) return fail("systemctl set-default: give a target, e.g. multi-user.target", 1);
+      sh.defaultTarget = unit;
+      return ok(`Created symlink /etc/systemd/system/default.target → /usr/lib/systemd/system/${unit}.`);
+    }
+    const name = (unit ?? "").replace(/\.service$/, "");
+    if (action === "is-enabled") return name ? (sh.enabled.has(name) ? ok("enabled") : fail("disabled", 1)) : fail("systemctl is-enabled: unit name required", 1);
+    if (action === "is-active") return name ? ok("active") : fail("systemctl is-active: unit name required", 1);
+    if (["start", "stop", "restart", "enable", "disable", "reload"].includes(action)) {
+      if (!name) return fail(`systemctl ${action}: unit name required`, 1);
+      if (action === "enable") sh.enabled.add(name);
+      if (action === "disable") sh.enabled.delete(name);
+      return ok();
     }
     return fail(`systemctl: unknown action '${action}'`, 1);
   },
@@ -1345,26 +1617,144 @@ const commands: Record<string, Handler> = {
     return ok(`${path}: ASCII text`);
   },
 
-  lsattr: (sh, args) => ok(args.map((a) => `---------------- ${a}`).join("\n")),
 
-  chattr: () => ok("chattr: simulated. File attributes are not changed in this lab."),
-
-  getfacl: (sh, args) => {
-    const path = args[0];
-    if (!path) return fail("Usage: getfacl <file>", 1);
-    const node = sh.fs.lookup(path);
-    if (!node) return fail(`getfacl: ${path}: No such file or directory`, 1);
-    return ok([`# file: ${path}`, `# owner: ${node.owner}`, `# group: ${node.group}`, "user::rw-", "group::r--", "other::r--"].join("\n"));
+  // chattr +i (immutable) and +a (append-only), notes p.109-110.
+  chattr: (sh, args) => {
+    const [spec, ...targets] = args;
+    if (!spec || !/^[+-=][ia]+$/.test(spec) || targets.length === 0) {
+      return fail("Usage: chattr [-+=ia] files...", 1);
+    }
+    for (const t of targets) {
+      const node = sh.fs.lookup(t);
+      if (!node) return fail(`chattr: No such file or directory while trying to stat ${t}`, 1);
+      const letters = spec.slice(1);
+      let attrs = node.attrs ?? "";
+      if (spec[0] === "=") attrs = letters;
+      else if (spec[0] === "+") for (const l of letters) { if (!attrs.includes(l)) attrs += l; }
+      else attrs = [...attrs].filter((l) => !letters.includes(l)).join("");
+      node.attrs = attrs;
+    }
+    return ok();
   },
 
-  setfacl: () => ok("setfacl: simulated. ACLs are not changed in this lab."),
+  lsattr: (sh, args) => {
+    const targets = args.length > 0 ? args : Object.keys((sh.fs.lookup(".") as { children?: object })?.children ?? {});
+    const out: string[] = [];
+    for (const t of targets) {
+      const node = sh.fs.lookup(t);
+      if (!node) return fail(`lsattr: No such file or directory while trying to stat ${t}`, 1);
+      // ext4 shows e (extents) on every file; i and a sit in their usual columns.
+      const cols = "----------------------".split("");
+      if (node.attrs?.includes("i")) cols[4] = "i";
+      if (node.attrs?.includes("a")) cols[5] = "a";
+      cols[14] = "e";
+      out.push(`${cols.join("")} ${args.length > 0 ? t : `./${t}`}`);
+    }
+    return ok(out.join("\n"));
+  },
+
+  getfacl: (sh, args) => {
+    const paths = args.filter((a) => !a.startsWith("-"));
+    if (paths.length === 0) return fail("Usage: getfacl [-R] file ...", 1);
+    const blocks: string[] = [];
+    for (const path of paths) {
+      const node = sh.fs.lookup(path);
+      if (!node) return fail(`getfacl: ${path}: No such file or directory`, 1);
+      const triple = (shift: number) =>
+        (node.mode & (4 << shift) ? "r" : "-") + (node.mode & (2 << shift) ? "w" : "-") + (node.mode & (1 << shift) ? "x" : "-");
+      const lines = [`# file: ${path.replace(/^\//, "")}`, `# owner: ${node.owner}`, `# group: ${node.group}`, `user::${triple(6)}`];
+      const acl = node.acl ?? [];
+      for (const e of acl.filter((e) => e.kind === "user")) lines.push(`user:${e.name}:${e.perms}`);
+      lines.push(`group::${triple(3)}`);
+      for (const e of acl.filter((e) => e.kind === "group")) lines.push(`group:${e.name}:${e.perms}`);
+      if (acl.length > 0) {
+        // The mask is the most any named entry or the owning group can get.
+        const all = [triple(3), ...acl.map((e) => e.perms)];
+        const has = (i: number, ch: string) => all.some((p) => p[i] === ch);
+        lines.push(`mask::${has(0, "r") ? "r" : "-"}${has(1, "w") ? "w" : "-"}${has(2, "x") ? "x" : "-"}`);
+      }
+      lines.push(`other::${triple(0)}`);
+      blocks.push(lines.join("\n"));
+    }
+    return ok(blocks.join("\n\n"));
+  },
+
+  // setfacl -m u:NAME:rwx / g:NAME:rw, -x u:NAME, -b, -R (notes p.98-108).
+  setfacl: (sh, args) => {
+    let recursive = false;
+    let action: "m" | "x" | "b" | null = null;
+    let spec = "";
+    const targets: string[] = [];
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i];
+      if (/^-[Rmxb]+$/.test(a)) {
+        if (a.includes("R")) recursive = true;
+        if (a.includes("b")) action = "b";
+        if (a.includes("m") || a.includes("x")) {
+          action = a.includes("m") ? "m" : "x";
+          spec = args[++i] ?? "";
+        }
+      } else targets.push(a);
+    }
+    if (!action || targets.length === 0 || (action !== "b" && !spec)) {
+      return fail("Usage: setfacl [-R] {-m|-x} acl_spec file ... | setfacl -b file ...", 2);
+    }
+    const entries: AclEntry[] = [];
+    if (action !== "b") {
+      for (const part of spec.split(",")) {
+        const m = part.match(/^(u|user|g|group):([^:]+)(?::([rwx-]{1,3}))?$/);
+        if (!m || (action === "m" && !m[3])) return fail(`setfacl: Option -${action}: Invalid argument near character 1`, 2);
+        const kind = m[1].startsWith("u") ? "user" : "group";
+        if (kind === "user" && !sh.accounts.users[m[2]]) return fail(`setfacl: Option -${action}: Invalid argument near character 3`, 2);
+        if (kind === "group" && !sh.accounts.groups[m[2]]) return fail(`setfacl: Option -${action}: Invalid argument near character 3`, 2);
+        const p = m[3] ?? "";
+        const perms = `${p.includes("r") ? "r" : "-"}${p.includes("w") ? "w" : "-"}${p.includes("x") ? "x" : "-"}`;
+        entries.push({ kind, name: m[2], perms });
+      }
+    }
+    const apply = (n: Node) => {
+      let acl = n.acl ?? [];
+      if (action === "b") acl = [];
+      for (const e of entries) {
+        acl = acl.filter((x) => !(x.kind === e.kind && x.name === e.name));
+        if (action === "m") acl.push(e);
+      }
+      n.acl = acl;
+      if (recursive && n.type === "dir") for (const c of Object.values(n.children)) apply(c);
+    };
+    for (const t of targets) {
+      const node = sh.fs.lookup(t);
+      if (!node) return fail(`setfacl: ${t}: No such file or directory`, 1);
+      apply(node);
+    }
+    return ok();
+  },
 
   visudo: () => ok("visudo: simulated. The sudoers file is not opened in this lab."),
 
-  chage: (_sh, args) => {
-    const user = args[args.length - 1];
-    if (args[0] === "-l" && user) return ok(`Last password change: Dec 01, 2026\nPassword expires: never\nAccount expires: never`);
-    return fail("chage: interactive mode is not simulated. Use chage -l <user>.", 1);
+  chage: (sh, args) => {
+    const name = args[args.length - 1];
+    const u = name ? sh.accounts.users[name] : undefined;
+    if (!u) return fail(`chage: user '${name ?? ""}' does not exist in /etc/passwd`, 1);
+    const opt = (f: string) => {
+      const i = args.indexOf(f);
+      return i >= 0 ? args[i + 1] : undefined;
+    };
+    if (args[0] === "-l") {
+      const max = u.maxDays === 99999 ? "never" : `${u.maxDays} days after the last change`;
+      return ok(
+        `Last password change\t\t\t\t\t: Dec 01, 2026\nPassword expires\t\t\t\t\t: ${max}\nAccount expires\t\t\t\t\t\t: ${u.expires || "never"}\nMaximum number of days between password change\t\t: ${u.maxDays}`,
+      );
+    }
+    const e = opt("-E");
+    const m = opt("-M");
+    if (e !== undefined) {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(e) && e !== "-1") return fail(`chage: invalid date '${e}'`, 1);
+      u.expires = e === "-1" ? "" : e;
+    }
+    if (m !== undefined) u.maxDays = Number(m);
+    if (e === undefined && m === undefined) return fail("chage: interactive mode is not simulated. Use -l, -E YYYY-MM-DD or -M <days>.", 1);
+    return ok();
   },
 
   mkfs: () => ok("mkfs: simulated. No filesystem was created in this lab."),
@@ -1450,6 +1840,23 @@ export class Shell {
   logins: string[];
   user: string;
   history: string[] = [];
+  /** systemd default target (systemctl get-default / set-default). */
+  defaultTarget = "graphical.target";
+  /** Services enabled at boot (systemctl enable / disable / is-enabled). */
+  enabled = new Set<string>(["sshd", "crond", "rsyslog"]);
+
+  /** Write /etc/passwd, /etc/group and /etc/shadow from the account model. */
+  syncAccountFiles(): void {
+    this.fs.mkdirp("/etc");
+    const put = (path: string, text: string, mode: number) => {
+      const n = this.fs.lookup(path);
+      if (n && n.type === "file") n.content = text;
+      else this.fs.writeFile(path, text, { mode });
+    };
+    put("/etc/passwd", this.accounts.passwdText(), 0o644);
+    put("/etc/group", this.accounts.groupText(), 0o644);
+    put("/etc/shadow", this.accounts.shadowText(), 0o000);
+  }
   lastStatus = 0;
   env: Record<string, string>;
   /** File creation mask for this session (default 022, as on RHEL). */
@@ -1557,19 +1964,25 @@ export class Shell {
 
     const expanded = this.expand(trimmed);
     let body = expanded;
-    let redirect: { path: string; append: boolean } | null = null;
-    const redir = expanded.match(/^(.*?)\s*(>>?)\s*(\S+)$/);
-    if (redir && !redir[1].trim().endsWith("|")) {
+    // Redirections at the end of the line, read right to left:
+    // > and 1> send normal output, 2> sends errors, &> sends both; >> appends (notes p.125).
+    const redirects: { fd: 1 | 2 | 3; path: string; append: boolean }[] = [];
+    for (;;) {
+      const redir = body.match(/^(.*?)\s*(&>|[12]?>>?)\s*(\S+)$/);
+      if (!redir || redir[1].trim() === "" || redir[1].trim().endsWith("|")) break;
+      const op = redir[2];
+      const fd = op === "&>" ? 3 : op.startsWith("2") ? 2 : 1;
+      redirects.unshift({ fd, path: redir[3], append: op.endsWith(">>") });
       body = redir[1].trim();
-      redirect = { path: redir[3], append: redir[2] === ">>" };
     }
 
     const stages = splitTopLevel(body, "|");
     let stdin: string | null = null;
     let status = 0;
-    let lastOutput = "";
     for (const stage of stages) {
-      const [name, ...args] = tokenize(stage);
+      this.syncAccountFiles();
+      const words = tokenizeWords(stage).flatMap((w) => (w.glob ? expandGlob(this.fs, w.text) : [w.text]));
+      const [name, ...args] = words;
       if (!name) {
         return this.finish(fail("bash: syntax error near unexpected token `|'", 2));
       }
@@ -1577,25 +1990,32 @@ export class Shell {
         return this.runFile(name, args, true);
       }
       const handler = commands[name];
-      if (!handler) return this.finish(fail(`bash: ${name}: command not found`, 127));
-      const result = handler(this, args, stdin);
+      const result: RunResult = handler ? handler(this, args, stdin) : fail(`bash: ${name}: command not found`, 127);
       stdin = result.output;
       status = result.status;
-      lastOutput = result.output;
     }
     // Like bash, a pipeline's status is the status of its last command.
+    const text = (stdin ?? "").replace(/\n$/, "");
+    if (redirects.length === 0) return this.finish({ output: text, status });
 
-    if (redirect) {
-      const err = this.fs.writeFile(redirect.path, (stdin ?? "") + "\n", {
-        append: redirect.append,
+    // A failed command's text is its error message; a successful one's is normal output.
+    const isErr = status !== 0 && text !== "";
+    let shownOut = isErr ? "" : text;
+    let shownErr = isErr ? text : "";
+    for (const r of redirects) {
+      const goes = (r.fd === 1 || r.fd === 3 ? shownOut : "") + (r.fd === 2 || r.fd === 3 ? shownErr : "");
+      const content = r.fd === 1 && !isErr ? `${goes}\n` : goes === "" ? "" : `${goes}\n`;
+      const err = this.fs.writeFile(r.path, content, {
+        append: r.append,
         owner: this.user,
         group: this.groupOf(this.user),
+        mode: 0o666 & ~this.umask,
       });
       if (err) return this.finish(fail(`bash: ${err}`, 1));
-      return this.finish(ok());
+      if (r.fd === 1 || r.fd === 3) shownOut = "";
+      if (r.fd === 2 || r.fd === 3) shownErr = "";
     }
-    void lastOutput;
-    return this.finish({ output: (stdin ?? "").replace(/\n$/, ""), status });
+    return this.finish({ output: [shownOut, shownErr].filter((s) => s !== "").join("\n"), status });
   }
 
   /** Run a multi-line script (or a few ;-separated commands) and return its combined output. */
